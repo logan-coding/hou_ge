@@ -1,0 +1,320 @@
+# PR 审查助理运行说明
+
+本助理监测指定飞书群中的 GitHub PR 链接，核对 GitHub 状态后自动 Approve，不做代码审查或合并。先完成 dry-run，再开启真实批准。
+
+以下命令从项目根目录执行。日常使用走第 1—6 节；全容器演练走第 1、3、8 节。字段细节统一见[接入配置](../技术方案/接入配置.md)，无需手工复制或替换源码。
+
+## 1. 准备项目
+
+需要 Node.js 24；本机运行还需要 PostgreSQL 17 和飞书 CLI。已有 nvm 时：
+
+```bash
+cd /Users/tt/workspace/hou_ge
+nvm install 24
+nvm use
+node --version
+npm ci
+npm run config:init
+```
+
+其他机器将 `cd` 后的路径换成实际检出目录。确认 Node 显示 `v24...`。`config:init` 创建或补充 `config/integrations.local.json`，保留已有值并生成缺失的 Web 口令；已有对象缺少的其他子字段仍需按字段说明补齐。
+
+## 2. 准备数据库：选择一种方式
+
+### 2.1 使用已有 PostgreSQL（本机已有服务时优先）
+
+准备独立的 `hou_ge` 登录账号和业务库。下面以本机管理员 `tt` 为例；其他机器换成实际管理员账号。不要让应用使用管理员账号或测试库。
+
+```bash
+psql -h 127.0.0.1 -p 5432 -U tt -d postgres
+```
+
+进入 `psql` 后，先用 `\du hou_ge` 和 `\l hou_ge` 查看账号、库是否存在。仅在不存在时执行对应创建命令：
+
+```text
+CREATE ROLE hou_ge LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+\password hou_ge
+CREATE DATABASE hou_ge OWNER hou_ge;
+\q
+```
+
+`\password` 会提示输入两次密码。已有账号时使用已知密码，需重置时再单独执行 `\password hou_ge`；已有库应确认 `hou_ge` 有建表及建 schema 权限。
+
+将本地配置中的 `runtime.databaseUrl` 填为：
+
+```text
+postgres://hou_ge:你设置的密码@127.0.0.1:5432/hou_ge
+```
+
+密码中的 URL 特殊字符需编码。验证连接：
+
+```bash
+psql -h 127.0.0.1 -p 5432 -U hou_ge -d hou_ge -W -c 'SELECT current_user, current_database();'
+```
+
+检查两列均为 `hou_ge`。配置文件只描述连接，不会自动创建账号或数据库。
+
+### 2.2 使用 Docker 数据库（本机练习）
+
+先启动 Docker Desktop/daemon，确认 `docker version` 同时有 Client 和 Server。检查端口：
+
+```bash
+lsof -nP -iTCP:5432 -sTCP:LISTEN
+```
+
+已有 PostgreSQL 占用 5432 时，可使用上面的已有服务；若仍要另开容器，将 `deploy/docker-compose.yml` 的数据库端口映射改为 `127.0.0.1:55432:5432`，本机连接地址也改用 55432，避免停掉已有数据库。
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d postgres
+docker compose -f deploy/docker-compose.yml exec postgres pg_isready -U hou_ge -d hou_ge
+```
+
+确认显示 accepting connections。当前 Compose 初始化账号、库均为 `hou_ge`，练习密码固定为 `hou_ge_dev`；本机配置使用 `postgres://hou_ge:hou_ge_dev@127.0.0.1:5432/hou_ge`，端口按实际映射调整。
+
+## 3. 填写接入配置
+
+在编辑器打开 `config/integrations.local.json`，按顺序填写：
+
+1. 飞书 `appId`、`appSecret`、至少一个真实群 ID 到 `chatIds`。默认免入群方案为 `identity="user"`、`messageSource.mode="search"`，需在同一操作系统账号下为同一应用执行 `lark-cli auth login --scope "search:message"`。bot/events 方案则需机器人入群、群消息权限及订阅 `im.message.receive_v1`。详情见[飞书接入](../技术方案/接入配置.md#2-飞书字段)。
+2. 按[GitHub token 创建步骤](../技术方案/接入配置.md#31-创建并填写-githubauthtoken)填写 `github.auth.token`，首次将 `github.repositories` 限定为允许测试的仓库。
+3. 核对第 2 节准备的数据库地址，保存 `runtime.webToken` 用于网页登录。本机 `runtime.host` 使用 `127.0.0.1`，端口默认 3000。
+4. 首次保持 `model.enabled=false`、`feishu.notifications.chatId=""`。模型和通知后续按需开启。
+
+完整类型、必填项、环境变量与修改生效方式见[配置字段说明](../技术方案/接入配置.md)。真实配置已被 Git 忽略，不填入示例文件、文档或聊天。
+
+## 4. 迁移与诊断
+
+```bash
+npm install -g @larksuite/cli@1.0.98
+npm run db:migrate
+npm run doctor
+npm run build:web
+```
+
+| 检查 | 应看到的结果 |
+| --- | --- |
+| 迁移 | 首次显示 `Applied ...sql`；重复执行不重复应用 |
+| doctor | `Database OK`、正确的 `GitHub identity`、各关注群 `Feishu readable`，身份和 source 与配置一致 |
+| Web 构建 | 构建成功并生成 `apps/web/dist` |
+
+doctor 不提交批准，也不完整验证仓库写权限或实时消息覆盖。任一步失败先处理错误，再继续启动。
+
+## 5. 启动与演练
+
+两个终端都先进入同一项目目录并执行 `nvm use`。如使用 `HOU_GE_CONFIG`，两边须指定同一文件。
+
+终端 A：
+
+```bash
+cd /Users/tt/workspace/hou_ge
+nvm use
+npm run start:api
+```
+
+终端 B：
+
+```bash
+cd /Users/tt/workspace/hou_ge
+nvm use
+APPROVE_ENABLED=0 SEND_FEISHU=0 npm run start:worker
+```
+
+访问 `http://127.0.0.1:3000`，输入 `runtime.webToken`。确认 API 显示监听地址，worker 显示正确 GitHub 身份及 `DRY-RUN`，events 模式还应显示 CLI ready。
+
+1. user/search 首次启动后等待进入下一分钟，再在关注群发送 `请 approve 完整GitHub-PR链接`，检查记录为 dry-run，GitHub 没有增加批准。
+2. 发送普通 PR 链接、列表外仓库及重复消息，核对是否符合规则。
+3. 测试已合并、已关闭、草稿和自己创建的 PR，应分别跳过；检查来源、身份、版本与原因。
+4. 暂停助理或排除 PR，确认相应请求跳过；恢复后可手动重新处理目标请求。
+
+首次启动前的历史不批准；重启使用保存的游标补拉。新提交需要新的群消息携带该 PR 链接。已入库的新修订会阻止旧修订继续执行；**目前未完整接入消息撤回事件，撤回消息不能保证取消排队动作，需在 Web 暂停或排除 PR。** 暂停返回前可能等待已开始的外部写入结束，已提交的批准不会自动撤销。
+
+## 6. 开启真实批准
+
+在终端 B 按 Ctrl+C 停止原 worker，再启动：
+
+```bash
+APPROVE_ENABLED=1 SEND_FEISHU=0 npm run start:worker
+```
+
+确认日志为 LIVE，使用他人创建且允许测试的 PR 发送一条新请求，核对 GitHub 上的批准身份、commit 与 review ID。重复请求应记录已处理，不重复批准。Approve 不代表代码审查、合并或交付。
+
+需要飞书通知时，先核对 `feishu.notifications.chatId`，再重启 worker：
+
+```bash
+APPROVE_ENABLED=1 SEND_FEISHU=1 npm run start:worker
+```
+
+恢复演练时，停止原 worker，再按第 5 节以两个开关均为 `0` 启动。仅保留一个 worker。
+
+## 7. 报告与异常恢复
+
+报告可在 Web 生成，也可运行：
+
+```bash
+npm run report -- daily
+npm run report -- weekly --previous
+npm run report -- monthly --previous
+```
+
+`daily|weekly|monthly` 不带 `--previous` 为当前周期截至现在，带参数为完整上一周期。worker 按上海时区每日 08:00、周一 08:00、每月 1 日 08:00 生成上一周期报告；停机错过的周期手动补生成。报告区分请求消息、唯一 PR 和批准动作；PR 状态与遗留清单为生成时快照。
+
+`executing/uncertain` 表示结果未核对，先在 Web 核对远端，或使用真实动作 ID：
+
+```bash
+npm run resolve-action -- 123
+```
+
+仍无法确认时保持原状态。只有人工确认该次写入没有发送后，才停止 worker、标记可重试并重放指定消息：
+
+```bash
+npm run resolve-action -- 123 --confirmed-not-sent
+npm run replay -- --message-id om_真实消息ID
+```
+
+然后按第 5 节或第 6 节，以明确的演练／真实模式重启 worker。普通失败或演练记录可从 Web 重试；已成功的同一来源不能靠重放反复批准。
+
+配置变更后的生效方式见[配置修改与 Web](../技术方案/接入配置.md#8-配置修改与-web)。
+
+## 8. 全容器演练（替代本机运行）
+
+先完成第 1、3 节；数据库由 Compose 创建，无需在宿主机执行第 4 节或安装 CLI。确认 Docker 可用、数据库端口可用，并停止宿主机上的 API/worker。
+
+在本地配置中将数据库地址设为 `postgres://hou_ge:hou_ge_dev@postgres:5432/hou_ge`、`runtime.host` 设为 `0.0.0.0`、端口设为 3000。容器访问数据库始终使用内部服务名 `postgres` 和端口 5432。
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app build
+docker compose -f deploy/docker-compose.yml up -d postgres
+docker compose -f deploy/docker-compose.yml --profile app run --rm api npm run db:migrate
+docker compose -f deploy/docker-compose.yml --profile app run --rm api npm run doctor
+APPROVE_ENABLED=0 SEND_FEISHU=0 docker compose -f deploy/docker-compose.yml --profile app up -d api worker
+docker compose -f deploy/docker-compose.yml logs --tail 100 worker
+```
+
+按第 5 节完成演练。需要真实批准时，使用明确开关重新创建 worker 容器：
+
+```bash
+APPROVE_ENABLED=1 SEND_FEISHU=0 docker compose -f deploy/docker-compose.yml --profile app up -d --force-recreate worker
+```
+
+当前 Compose 是 bot 模式的本机练习配置；user/search 凭证存储未接入容器，请先采用本机运行。长期使用前，首次初始化时需让 `services.postgres.environment.POSTGRES_PASSWORD` 与本地配置的数据库密码一致；修改后的真实密码不要提交 Git。已有数据卷时需先在 PostgreSQL 中修改角色密码，仅修改 Compose 不会改变原密码，也不要删除数据卷解决连接失败。
+
+网页默认仅绑定宿主机 `127.0.0.1:3000`。远程访问可在自己电脑建立隧道：`ssh -N -L 13000:127.0.0.1:3000 user@实际服务器`，再访问本机 13000 端口。
+
+## 9. 开发验证与备份
+
+数据库测试使用独立且库名以 `_test` 结尾的库，以有建库权限的本机用户执行；连接地址改成实际测试账号：
+
+```bash
+createdb hou_ge_test
+TEST_DATABASE_URL=postgres://你的本机用户@127.0.0.1:5432/hou_ge_test npm test
+npm run typecheck
+npm run build:web
+```
+
+不提供 `TEST_DATABASE_URL` 时数据库测试会 SKIP。测试使用模拟的 GitHub、飞书和通知，不替代真实接入验收；验证范围见[验证记录](../验证记录/PR审查助理.md)。开发网页可用 `npm run dev:web`，API 改端口时同步修改 `apps/web/vite.config.ts` 中的代理。
+
+容器数据库备份示例：
+
+```bash
+mkdir -p backups
+docker compose -f deploy/docker-compose.yml exec -T postgres pg_dump -U hou_ge -d hou_ge -Fc > backups/hou_ge.dump
+```
+
+备份含群消息，已被 Git 忽略。升级前备份；恢复验证使用独立库，不能直接覆盖业务库。
+
+### 9.1 后台手动删除数据
+
+部署该功能先执行 `npm run db:migrate` 应用 `006_manual_deletion.sql`，重新构建 Web 并重启 API/worker。此功能不配置自动删除，也不会在升级时清理业务数据。
+
+1. 在后台打开“数据管理”，选择截止日期（上海时间当天零点，不含当天）和数据类别，点击“预览删除范围”。预览不会删除数据。
+2. 查看可删除数量及受保护来源数。PR 历史关联删除链接、全部修订、识别、动作及已投递任务；报告须单独选择，通知类别仅清空已发送正文与错误信息。每次最多 500 条来源消息、500 份报告、500 条通知正文和 500 条独立已投递任务；来源关联任务另计。
+3. 自行备份后停止 worker。终端前台运行时使用 `Ctrl+C`，Compose 运行时使用 `docker compose -f deploy/docker-compose.yml stop worker`。仅在 Web 暂停助理不等于停止 worker。
+4. 保持 API 运行，刷新后台确认 worker 已停止；预览超过十分钟或数据发生变化时重新预览。输入“删除”，点击确认按钮，只执行本次预览。
+5. 完成后查看实际删除数量；若还有数据，需再次手动预览、确认。按原来的演练或真实模式重新启动 worker，相关开关按前文配置。
+
+活跃 PR、未处理/执行中/待核对记录、未投递任务、未发通知、有关联事项的来源会跳过。来源删除保留少量哈希以防旧消息重投；通知保留去重标识，避免再次发送。这些标识不含被清除正文。配置、游标、暂停和排除设置保留，远端 GitHub 批准和飞书消息不撤销。
+
+历史明细删除后不可从后台恢复，新报告只能统计现存明细；未选择删除的报告快照和自行保存的备份仍可能包含历史内容。删除后数据库文件不一定立即缩小，释放空间可供后续写入复用。
+
+## 10. 常见错误
+
+| 现象 | 处理 |
+| --- | --- |
+| `role "hou_ge" does not exist` | 按第 2.1 节创建角色；确认连接的是预期数据库实例 |
+| `database "hou_ge" does not exist` | 创建业务库并执行迁移 |
+| `password authentication failed` | 核对角色密码、连接地址及 URL 编码；容器已有卷按第 8 节处理 |
+| 数据库或 API 端口占用 | 使用已有服务，或同步调整端口映射和连接地址 |
+| `Invalid configuration fields` | 按报错字段补齐配置，检查 JSON 类型；不要覆盖已有凭据 |
+| CLI 找不到／读群失败 | 检查 `feishu.cliPath`、应用发布、权限与群访问；不自动改用用户身份 |
+| `token_missing` / `no access token available for bot` | 当前后端会自动获取并注入 bot 令牌；确认使用修复后的代码，核对同一应用的 App ID／App Secret，再运行 doctor；无需用户 OAuth 登录 |
+| `230002: Bot/User can NOT be out of the chat` | bot 历史读取要求机器人在群内。免入群请使用 user/search，并完成同一应用的用户搜索授权；不能只给 bot 开通 search:message。详见接入配置第 2.3 节 |
+| GitHub 403/404 | 检查实际身份、目标仓库范围、组织审批及 Pull requests 写权限 |
+| `Another worker is already running` | 停止另一终端或容器里的 worker，只保留一个 |
+
+## 11. 查看消息与 PR 处理日志
+
+重启 worker 后，`[Feishu]` 打印每轮读取以及每条消息的入库/跳过结果；`[PR]` 打印识别、目标核对和最终处理状态。使用 `message=` 关联同一飞书消息，使用 `event=` 关联其修订和队列任务。日志不打印完整消息正文。
+
+- `消息已入库并排队`：仅保存提取的 PR 链接与来源元数据，等待状态检查；若链接已移除，仅记录空正文的失效修订。
+- `重复消息，无需重复处理`：重叠窗口再次读到已入库修订，不重复排队。
+- `无有效PR链接或重复失效修订，不保存聊天正文`：普通聊天、仓库/issue 链接及无效 PR 编号不入库、不排队；已保存来源的链接移除修订去重后也会跳过。
+- `早于首次监测时间`：历史边界过滤，不触发审批。
+- `status=ignored`：当前消息没有有效 GitHub PR 链接。
+- PR 目标直接从当前消息提取，不依赖模型推断或之前的消息。
+- `处理结果 ... status=dry-run`：完成目标核对，未实际批准。
+- `处理结果 ... status=skipped/failed/uncertain`：查看同一行 `reason=`；`uncertain` 先核对远端，不能直接重发。
+
+演练请在关注群发送新的 `请 approve https://github.com/实际组织/实际仓库/pull/实际编号`。普通仓库地址不是 PR 地址；有效 PR 链接即触发状态检查，不要求 approve 字样。重启不会重新执行已去重的旧消息。
+
+2026-10-19 规则更新：当前消息只要包含有效 GitHub PR 链接即检查，分享、问句、引用或否定措辞均不阻止链接触发。暂停/排除请使用 Web 控制。既有 ignored 消息不会因重启重新排队，发送新链接消息即可。
+
+2026-10-19 存储更新：新接收消息只保存有效 PR 的规范链接及群、消息、发送者、时间等必要标识，不保存周围聊天正文。普通消息不入库、不排队；移除已保存消息中的 PR 链接，仅留下空正文修订，阻止旧请求执行。此次更新不自动删除已有消息正文或报告快照；重启 worker 后对新接收数据生效。
+
+## 12. 自定义模型服务地址
+
+在 `config/integrations.local.json` 的 `model` 中配置：
+
+```json
+{
+  "enabled": true,
+  "provider": "anthropic",
+  "baseUrl": "https://gateway.example/anthropic",
+  "modelId": "claude-sonnet-4-6",
+  "apiKey": "填写服务密钥",
+  "timeoutSeconds": 90
+}
+```
+
+地址为兼容 Anthropic Messages 的 API 基础路径，后端会追加 `/v1/messages`；不要填写完整消息接口。留空或省略 `baseUrl` 使用默认地址。模型名须为当前 PI 目录支持的模型。配置完成后生成一份新报告验证；模型仅整理报告，不参与 PR 批准。已有报告可能直接复用，不重新调用模型。
+
+### OpenAI 或兼容服务
+
+```json
+{
+  "enabled": true,
+  "provider": "openai",
+  "baseUrl": "https://你的服务地址/v1",
+  "modelId": "服务提供的模型名称",
+  "apiKey": "服务密钥",
+  "timeoutSeconds": 90
+}
+```
+
+使用 Chat Completions 协议，地址自动追加 `/chat/completions`。官方 OpenAI 可省略 baseUrl（默认 `https://api.openai.com/v1`）；自定义服务须支持流式 Chat Completions。当前适配器设置最大输出 4096 token，服务模型需支持该参数。模型只用于报告整理。2026-10-19 已用本地配置的 OpenAI 兼容服务和 deepseek-v4-flash 完成真实连通测试，约 1.08 秒返回“连接成功”；此结果不代表所有模型或服务均通过验证。
+
+## 13. 提交与忽略范围
+
+建议提交根工程文件、后端与前端源码、契约、SQL 迁移、回归测试、部署文件、`config/integrations.example.json` 和正式文档。测试文件属于可重复验证的项目代码；临时测试脚本、截图和测试库导出不提交。实施计划 `docs/superpowers/plans/` 可按团队约定选择。
+
+`.gitignore` 排除本地 JSON 配置及副本、`.env` 系列（示例除外）、本地 CLI 凭证目录、依赖、构建结果、覆盖率、日志、备份、运行目录及编辑器临时文件；`.dockerignore` 同时排除这些本地内容，文档也不进入镜像。数据库迁移 `.sql` 和 lockfile 保留提交。默认 Compose 密码仅用于本地练习，真实配置保持在忽略文件中。
+
+提交前检查：
+
+```bash
+git status --short
+git check-ignore config/integrations.local.json
+git diff --cached --name-only
+git diff --cached --check
+```
+
+按具体文件暂存，不强制添加忽略文件；忽略规则不会自动移除已经被 Git 跟踪的秘密文件。用户授权凭证保存在本机 CLI 存储，不放入项目或镜像。
