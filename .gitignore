@@ -1,0 +1,35 @@
+/config/integrations.local.json
+/config/integrations.local.json.*
+/config/*.local.json
+/config/*.local.json.*
+node_modules/
+dist/
+coverage/
+backups/
+*.log
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+!.env.*.example
+/.lark-cli/
+/config/credentials*.json
+/config/tokens*.json
+
+# Local runtime and database exports
+/.run/
+/tmp/
+/temp/
+*.pid
+*.pid.lock
+*.dump
+*.sql.gz
+*.tsbuildinfo
+
+# OS/editor temporary files
+.DS_Store
+._*
+*.swp
+*.swo
+*~

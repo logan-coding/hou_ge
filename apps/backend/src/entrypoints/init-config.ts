@@ -1,0 +1,12 @@
+import {readFileSync,writeFileSync,existsSync,chmodSync} from "node:fs";
+import {randomBytes} from "node:crypto";
+import {resolve} from "node:path";
+import {root} from "../config/load.js";
+const path=resolve(root,process.env.HOU_GE_CONFIG??"config/integrations.local.json");
+const config=JSON.parse(readFileSync(existsSync(path)?path:resolve(root,"config/integrations.example.json"),"utf8"));
+config.runtime??={databaseUrl:"postgres://hou_ge:hou_ge_dev@127.0.0.1:5432/hou_ge",host:"127.0.0.1",port:3000,webToken:randomBytes(32).toString("base64url"),myName:"我"};
+config.runtime.webToken ||= randomBytes(32).toString("base64url");
+config.model??={enabled:false,provider:"anthropic",baseUrl:"",modelId:"claude-sonnet-4-6",apiKey:"",timeoutSeconds:90};
+writeFileSync(path,JSON.stringify(config,null,2)+"\n",{mode:0o600});
+chmodSync(path,0o600);
+console.log("Local configuration initialized; existing values preserved. Fill integration credentials in your editor.");

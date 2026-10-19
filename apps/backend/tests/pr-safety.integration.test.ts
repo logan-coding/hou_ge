@@ -1,0 +1,254 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {fixture,databaseUrl,message,fakeGitHub} from "./fixtures.js";
+import {storeMessage} from "../src/db/messages.js";
+import {processPr} from "../src/agents/pr-approval/process.js";
+import {changeControl} from "../src/services/actions/controls.js";
+import {resolveAction} from "../src/services/actions/resolve.js";
+import {buildApp} from "../src/api/app.js";
+import {generateReport} from "../src/services/reports/generate.js";
+const opts={skip:!databaseUrl};
+test("ordinary chat and invalid PR targets are neither stored nor queued",opts,async()=>{
+ const f=await fixture();
+ try{
+  for(const [index,content] of [
+   "大家早上好", "请 approve 上面那个", "https://github.com/example/project",
+   "https://github.com/example/project/issues/123", "https://github.com/example/project/pull/0"
+  ].entries()){
+   assert.equal(await storeMessage(f.pool,f.config,{...message(`ordinary-${index}`),content}),false);
+  }
+  for(const table of ["source_messages","outbox","pr_requests"]){
+   assert.equal((await f.pool.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n,0,table);
+  }
+ }finally{await f.close();}
+});
+test("PR sources retain only canonical links and metadata, with duplicate delivery deduplicated",opts,async()=>{
+ const f=await fixture();
+ try{
+  const event={...message("links-only"),content:"私人聊天正文 https://github.com/Example/Project/pull/123/changes "+
+   "https://github.com/example/project/pull/123 https://github.com/Other/Repo/pull/456?tab=files 结束聊天"};
+  assert.equal(await storeMessage(f.pool,f.config,event),true);
+  assert.equal(await storeMessage(f.pool,f.config,event),false);
+  const stored=(await f.pool.query("SELECT * FROM source_messages")).rows;
+  assert.equal(stored.length,1);assert.equal(stored[0].id,event.id);
+  assert.equal(stored[0].chat_id,event.chatId);assert.equal(stored[0].message_id,event.messageId);
+  assert.equal(stored[0].content,"https://github.com/example/project/pull/123\nhttps://github.com/other/repo/pull/456");
+  assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM outbox")).rows[0].n,1);
+ }finally{await f.close();}
+});
+test("parallel duplicate sources and requests submit one approval; source/outbox is atomic",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();
+ try{
+  const event=message("one");await Promise.all([storeMessage(f.pool,f.config,event),storeMessage(f.pool,f.config,event)]);
+  assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM source_messages")).rows[0].n,1);
+  assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM outbox")).rows[0].n,1);
+  await storeMessage(f.pool,f.config,message("two"));
+  await Promise.all([processPr(f.pool,f.config,g.github,"one",true),processPr(f.pool,f.config,g.github,"two",true)]);
+  assert.equal(g.writes(),1);
+  assert.deepEqual((await f.pool.query("SELECT status FROM pr_actions ORDER BY id")).rows.map(r=>r.status),["approved","already-approved"]);
+ }finally{await f.close();}
+});
+test("lost write response is verified remotely and crash intent is reconciled",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();const approve=g.github.approve;
+ try{
+  g.github.approve=async(ref,sha)=>{await approve(ref,sha);throw new Error("lost response");};
+  await storeMessage(f.pool,f.config,message("one"));await processPr(f.pool,f.config,g.github,"one",true);
+  assert.equal(g.writes(),1);assert.equal((await f.pool.query("SELECT status FROM pr_actions")).rows[0].status,"approved");
+  await f.pool.query("UPDATE pr_actions SET status='executing',review_id=NULL");
+  await storeMessage(f.pool,f.config,message("two"));await processPr(f.pool,f.config,g.github,"two",true);
+  assert.equal((await f.pool.query("SELECT status FROM pr_actions WHERE event_id='one'")).rows[0].status,"approved");assert.equal(g.writes(),1);
+ }finally{await f.close();}
+});
+test("unknown writes and failed verification block retries across messages and restarts",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();let writes=0;let reads=0;
+ try{
+  g.github.approve=async()=>{writes++;throw new Error("timeout");};
+  g.github.reviews=async()=>{if(++reads>1)throw new Error("read unavailable");return [];};
+  await storeMessage(f.pool,f.config,message("one"));await processPr(f.pool,f.config,g.github,"one",true);
+  assert.equal((await f.pool.query("SELECT status FROM pr_actions")).rows[0].status,"uncertain");
+  g.github.reviews=async()=>[];
+  await storeMessage(f.pool,f.config,message("two"));await processPr(f.pool,f.config,g.github,"two",true);
+  await processPr(f.pool,f.config,g.github,"one",true);assert.equal(writes,1);
+  const id=(await f.pool.query("SELECT id FROM pr_actions WHERE event_id='one'")).rows[0].id;
+  assert.equal(await resolveAction(f.pool,g.github,Number(id)),"uncertain");
+  assert.equal(await resolveAction(f.pool,g.github,Number(id),true),"failed");
+  await processPr(f.pool,f.config,g.github,"one",true);assert.equal(writes,2);
+ }finally{await f.close();}
+});
+test("pause, exclusions, scope removal, own and closed PRs never write",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();
+ try{
+  await storeMessage(f.pool,f.config,message("one"));
+  await changeControl(f.pool,async c=>{await c.query("UPDATE assistant_controls SET paused=true");});
+  await processPr(f.pool,f.config,g.github,"one",true);
+  assert.equal((await f.pool.query("SELECT reason FROM pr_actions")).rows[0].reason,"paused");
+  await changeControl(f.pool,async c=>{await c.query("UPDATE assistant_controls SET paused=false");await c.query("INSERT INTO excluded_prs VALUES('example','project',123,now())");});
+  await processPr(f.pool,f.config,g.github,"one",true);
+  assert.equal((await f.pool.query("SELECT reason FROM pr_actions")).rows[0].reason,"excluded");
+  await f.pool.query("DELETE FROM excluded_prs");
+  let calls=0;
+  await processPr(f.pool,f.config,g.github,"one",true,()=>{const c=structuredClone(f.config);if(++calls>=3)c.github.repositories=["other/repo"];return c;});
+  assert.equal((await f.pool.query("SELECT reason FROM pr_actions ORDER BY id DESC")).rows[0].reason,"scope-changed");
+  for(const state of ["closed","draft","self"]){
+    g.pull.state=state==="closed"?"closed":"open";g.pull.draft=state==="draft";g.pull.user.login=state==="self"?"reviewer":"author";
+    await processPr(f.pool,f.config,g.github,"one",true);
+  }
+  assert.equal(g.writes(),0);
+ }finally{await f.close();}
+});
+test("new commits and dismissed approvals require fresh requests; changed head at write is skipped",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();
+ try{
+  await storeMessage(f.pool,f.config,message("one"));await processPr(f.pool,f.config,g.github,"one",true);
+  g.reviews[0].state="DISMISSED";
+  await processPr(f.pool,f.config,g.github,"one",true);assert.equal(g.writes(),1);
+  await storeMessage(f.pool,f.config,message("two"));await processPr(f.pool,f.config,g.github,"two",true);assert.equal(g.writes(),2);
+  g.pull.head.sha="sha2";await processPr(f.pool,f.config,g.github,"one",true);assert.equal(g.writes(),2);
+  await storeMessage(f.pool,f.config,message("three"));
+  const pull=g.github.pull;let calls=0;g.github.pull=async(ref)=>{const p=await pull(ref);p.head.sha=`changing-${++calls}`;return p;};
+  await processPr(f.pool,f.config,g.github,"three",true);assert.equal(g.writes(),2);
+  assert.match((await f.pool.query("SELECT reason FROM pr_actions WHERE event_id='three'")).rows[0].reason,/version-changed/);
+ }finally{await f.close();}
+});
+test("multiple PRs isolate permission failures and keep source, identity, title and state",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();const original=g.github.pull;
+ try{
+  const event=message("one");event.content+=" https://github.com/example/project/pull/124";
+  g.github.pull=async(ref)=>{if(ref.number===123)throw new Error("GitHub HTTP 403");return original(ref);};
+  await storeMessage(f.pool,f.config,event);await processPr(f.pool,f.config,g.github,"one",true);
+  const rows=(await f.pool.query("SELECT * FROM pr_actions ORDER BY pr_number")).rows;
+  assert.equal(rows[0].status,"failed");assert.equal(rows[1].status,"approved");assert.equal(rows[1].title,"Fix feature");assert.equal(rows[1].pr_state,"open");
+  assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM notifications")).rows[0].n,1);
+ }finally{await f.close();}
+});
+test("API auth, pause, exclusions, request retry and report enqueue persist correctly",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();const app=buildApp(f.pool,()=>f.config);
+ const headers={authorization:`Bearer ${f.config.runtime.webToken}`};
+ try{
+  assert.equal((await app.inject({url:"/api/actions"})).statusCode,401);
+  assert.equal((await app.inject({url:"/api/health"})).statusCode,200);
+  assert.equal((await app.inject({url:"/api/health?bypass=1"})).statusCode,200);
+  assert.equal((await app.inject({url:"/api/settings",headers})).json().repositoryMode,"any");
+  assert.equal((await app.inject({method:"POST",url:"/api/controls",headers,payload:{paused:true}})).statusCode,200);
+  await storeMessage(f.pool,f.config,message("one"));await processPr(f.pool,f.config,g.github,"one",true);
+  const action=(await app.inject({url:"/api/actions",headers})).json()[0];
+  assert.equal(action.source_content,"https://github.com/example/project/pull/123");
+  assert.equal((await app.inject({method:"POST",url:`/api/actions/${action.id}/retry`,headers,payload:{}})).statusCode,200);
+  await f.pool.query("UPDATE pr_actions SET status='uncertain'");
+  assert.equal((await app.inject({method:"POST",url:`/api/actions/${action.id}/retry`,headers,payload:{}})).statusCode,409);
+  assert.equal((await app.inject({method:"POST",url:"/api/reports",headers,payload:{kind:"weekly",previous:true}})).statusCode,200);
+  assert.equal((await app.inject({method:"POST",url:"/api/reports",headers,payload:{kind:"invalid"}})).statusCode,400);
+  assert.equal((await app.inject({method:"POST",url:"/api/exclusions",headers,payload:{owner:"Example",repo:"Project",number:123,excluded:true}})).statusCode,200);
+  assert.equal((await f.pool.query("SELECT owner FROM excluded_prs")).rows[0].owner,"example");
+ }finally{await app.close();await f.close();}
+});
+test("daily weekly monthly reports count requests, unique PRs and approvals separately",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();
+ try{
+  await storeMessage(f.pool,f.config,message("one"));await storeMessage(f.pool,f.config,message("two"));
+  await processPr(f.pool,f.config,g.github,"one",false);await processPr(f.pool,f.config,g.github,"one",true);await processPr(f.pool,f.config,g.github,"two",true);
+  for (const kind of ["daily","weekly","monthly"] as const){
+    const report=await generateReport(f.pool,f.config,kind,false);
+    assert.equal(report.facts.requestMessages,2);assert.equal(report.facts.uniquePrs,1);assert.equal(report.facts.approvedActions,1);assert.equal(report.facts.dryRunActions,1);
+    assert.equal(report.facts.alreadyApproved,1);assert.match(report.content,/不代表代码审查/);
+  }
+ }finally{await f.close();}
+});
+test("an edited or retracted source cannot execute its old queued request",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();
+ try{
+  const original=message("one");await storeMessage(f.pool,f.config,original);
+  const retracted={...original,id:"edited",content:"不要 approve",updatedAt:new Date(Date.now()+1000).toISOString()};
+  assert.equal(await storeMessage(f.pool,f.config,retracted),true);
+  assert.equal((await f.pool.query("SELECT content FROM source_messages WHERE id='edited'")).rows[0].content,"");
+  await processPr(f.pool,f.config,g.github,"one",true);
+  assert.equal(g.writes(),0);assert.equal((await f.pool.query("SELECT reason FROM pr_actions")).rows[0].reason,"source-superseded");
+  await processPr(f.pool,f.config,g.github,"edited",true);
+  assert.equal(g.writes(),0);
+  assert.equal((await f.pool.query("SELECT status FROM pr_requests WHERE event_id='edited'")).rows[0].status,"ignored");
+ }finally{await f.close();}
+});
+test("dry-run never writes; removing a watched group and invalid reload fail closed",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();
+ try{
+  await storeMessage(f.pool,f.config,message("one"));await processPr(f.pool,f.config,g.github,"one",false);
+  assert.equal(g.writes(),0);assert.equal((await f.pool.query("SELECT status FROM pr_actions")).rows[0].status,"dry-run");
+  let calls=0;
+  await processPr(f.pool,f.config,g.github,"one",true,()=>{if(++calls===3)throw new Error("Invalid configuration fields: github.repositories");return f.config;});
+  assert.equal(g.writes(),0);assert.equal((await f.pool.query("SELECT status FROM pr_actions WHERE mode='live'")).rows[0].status,"failed");
+  const removed=structuredClone(f.config);removed.feishu.chatIds=["oc_other"];
+  await processPr(f.pool,f.config,g.github,"one",true,()=>removed);assert.equal(g.writes(),0);
+ }finally{await f.close();}
+});
+test("pause completes after an active write and prevents the next pending request",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();let release!:()=>void;let started!:()=>void;
+ const gate=new Promise<void>(resolve=>{release=resolve;});const writing=new Promise<void>(resolve=>{started=resolve;});
+ const approve=g.github.approve;
+ try{
+  g.github.approve=async(ref,sha)=>{started();await gate;return approve(ref,sha);};
+  await storeMessage(f.pool,f.config,message("one"));const processing=processPr(f.pool,f.config,g.github,"one",true);
+  await writing;let paused=false;
+  const pause=changeControl(f.pool,async c=>{await c.query("UPDATE assistant_controls SET paused=true");}).then(()=>{paused=true;});
+  await new Promise(resolve=>setImmediate(resolve));assert.equal(paused,false);
+  release();await processing;await pause;assert.equal(g.writes(),1);
+  await storeMessage(f.pool,f.config,message("two",124));await processPr(f.pool,f.config,g.github,"two",true);assert.equal(g.writes(),1);
+  assert.equal((await f.pool.query("SELECT reason FROM pr_actions WHERE event_id='two'")).rows[0].reason,"paused");
+ }finally{release();await f.close();}
+});
+test("notification delivery remains disabled without the explicit send flag",opts,async()=>{
+ const {deliverNotifications}=await import("../src/services/reminders/notify.js");
+ const f=await fixture();const prior=process.env.SEND_FEISHU;delete process.env.SEND_FEISHU;
+ try{
+  f.config.feishu.notifications.chatId="oc_notice";
+  await f.pool.query("INSERT INTO notifications(key,text) VALUES('test','fake test notice')");
+  // cliPath='unused' would fail if a child were launched.
+  await deliverNotifications(f.pool,f.config);
+  assert.equal((await f.pool.query("SELECT status FROM notifications")).rows[0].status,"pending");
+ }finally{if(prior===undefined)delete process.env.SEND_FEISHU;else process.env.SEND_FEISHU=prior;await f.close();}
+});
+test("notification timeout persists target and checks it before any retry after config change",opts,async()=>{
+ const {deliverNotifications}=await import("../src/services/reminders/notify.js");
+ const {mkdtemp,writeFile,chmod,readFile,rm}=await import("node:fs/promises");
+ const {tmpdir}=await import("node:os");const {join}=await import("node:path");
+ const f=await fixture();const prior=process.env.SEND_FEISHU;process.env.SEND_FEISHU="1";
+ const dir=await mkdtemp(join(tmpdir(),"hou-ge-notify-"));const cli=join(dir,"fake-cli"),log=join(dir,"writes");
+ const originalFetch=globalThis.fetch;
+ globalThis.fetch=async()=>new Response(JSON.stringify({code:0,tenant_access_token:"fake-tenant-token",expire:7200}));
+ try{
+  await writeFile(cli,`#!${process.execPath}\nconst fs=require('node:fs');const args=process.argv;if(args.includes('+messages-send')){fs.appendFileSync(${JSON.stringify(log)},'write');process.exit(1);}if(args[args.indexOf('--chat-id')+1]!=='oc_original')process.exit(2);console.log(JSON.stringify({ok:true,data:{messages:[]}}));\n`);
+  await chmod(cli,0o700);f.config.feishu.cliPath=cli;f.config.feishu.notifications.chatId="oc_original";
+  await f.pool.query("INSERT INTO notifications(key,text) VALUES('test','fake test notice')");
+  await deliverNotifications(f.pool,f.config);
+  assert.equal((await f.pool.query("SELECT status,target_chat_id FROM notifications")).rows[0].status,"uncertain");
+  f.config.feishu.notifications.chatId="oc_other";
+  await deliverNotifications(f.pool,f.config);
+  assert.equal((await f.pool.query("SELECT target_chat_id FROM notifications")).rows[0].target_chat_id,"oc_original");
+  assert.equal(await readFile(log,"utf8"),"write");
+ }finally{globalThis.fetch=originalFetch;if(prior===undefined)delete process.env.SEND_FEISHU;else process.env.SEND_FEISHU=prior;await rm(dir,{recursive:true,force:true});await f.close();}
+});
+test("a head change before writing is rechecked and approval targets the settled current version",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();const original=g.github.pull;let reads=0;
+ try{
+  g.github.pull=async(ref)=>{const p=await original(ref);if(++reads>=2)p.head.sha="sha2";return p;};
+  await storeMessage(f.pool,f.config,message("one"));await processPr(f.pool,f.config,g.github,"one",true);
+  assert.equal(g.writes(),1);assert.equal(g.reviews[0].commit_id,"sha2");
+  const action=(await f.pool.query("SELECT * FROM pr_actions WHERE status='approved'")).rows[0];assert.equal(action.head_sha,"sha2");
+ }finally{await f.close();}
+});
+test("a bare PR link approves an open target; merged targets and messages without links do not",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();
+ try{
+  await storeMessage(f.pool,f.config,{...message("bare"),content:"https://github.com/example/project/pull/123/changes"});
+  await processPr(f.pool,f.config,g.github,"bare",true);
+  assert.equal(g.writes(),1);
+  g.pull.merged=true;
+  await storeMessage(f.pool,f.config,{...message("merged-link"),content:"分享 https://github.com/example/project/pull/124"});
+  await processPr(f.pool,f.config,g.github,"merged-link",true);
+  assert.equal(g.writes(),1);
+  assert.equal((await f.pool.query("SELECT reason FROM pr_actions WHERE event_id='merged-link'")).rows[0].reason,"merged");
+  assert.equal(await storeMessage(f.pool,f.config,{...message("no-link"),content:"请 approve 上面那个"}),false);
+  assert.equal(g.writes(),1);
+  assert.equal((await f.pool.query("SELECT 1 FROM source_messages WHERE id='no-link'")).rowCount,0);
+  assert.equal((await f.pool.query("SELECT 1 FROM outbox WHERE payload->>'eventId'='no-link'")).rowCount,0);
+ }finally{await f.close();}
+});

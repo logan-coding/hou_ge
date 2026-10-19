@@ -1,0 +1,47 @@
+services:
+  api:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["npm", "run", "start:api"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ../config/integrations.local.json:/app/config/integrations.local.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+  worker:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["npm", "run", "start:worker"]
+    restart: unless-stopped
+    environment:
+      APPROVE_ENABLED: "${APPROVE_ENABLED:-0}"
+      SEND_FEISHU: "${SEND_FEISHU:-0}"
+    volumes:
+      - ../config/integrations.local.json:/app/config/integrations.local.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: hou_ge
+      POSTGRES_PASSWORD: hou_ge_dev
+      POSTGRES_DB: hou_ge
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hou_ge -d hou_ge"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+volumes:
+  postgres-data:

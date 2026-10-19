@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "feishu": {
+    "cliPath": "lark-cli",
+    "brand": "feishu",
+    "identity": "user",
+    "appId": "",
+    "appSecret": "",
+    "chatIds": [],
+    "messageSource": {
+      "mode": "search",
+      "pollIntervalSeconds": 30,
+      "overlapSeconds": 600
+    },
+    "notifications": {
+      "chatId": ""
+    }
+  },
+  "github": {
+    "apiBaseUrl": "https://api.github.com",
+    "auth": {
+      "mode": "token",
+      "token": ""
+    },
+    "repositories": [],
+    "syncIntervalSeconds": 60
+  },
+  "runtime": {
+    "databaseUrl": "postgres://hou_ge:hou_ge_dev@127.0.0.1:5432/hou_ge",
+    "host": "127.0.0.1",
+    "port": 3000,
+    "webToken": "",
+    "myName": "我"
+  },
+  "model": {
+    "enabled": false,
+    "provider": "anthropic",
+    "baseUrl": "",
+    "modelId": "claude-sonnet-4-6",
+    "apiKey": "",
+    "timeoutSeconds": 90
+  }
+}

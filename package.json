@@ -1,0 +1,30 @@
+{
+  "name": "hou-ge",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24.0.0 <25"
+  },
+  "scripts": {
+    "doctor": "npm run doctor -w @hou-ge/backend",
+    "db:migrate": "npm run db:migrate -w @hou-ge/backend",
+    "start:api": "npm run start:api -w @hou-ge/backend",
+    "start:worker": "npm run start:worker -w @hou-ge/backend",
+    "replay": "npm run replay -w @hou-ge/backend --",
+    "report": "npm run report -w @hou-ge/backend --",
+    "test": "npm run test -w @hou-ge/backend",
+    "typecheck": "tsc --noEmit",
+    "dev:web": "npm run dev -w @hou-ge/web",
+    "build:web": "npm run build -w @hou-ge/web",
+    "resolve-action": "npm run resolve-action -w @hou-ge/backend --",
+    "config:init": "npm run config:init -w @hou-ge/backend"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "@types/node": "26.6.2"
+  }
+}

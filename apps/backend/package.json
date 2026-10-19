@@ -1,0 +1,32 @@
+{
+  "name": "@hou-ge/backend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "doctor": "tsx src/entrypoints/doctor.ts",
+    "db:migrate": "tsx src/entrypoints/migrate.ts",
+    "start:api": "tsx src/entrypoints/api.ts",
+    "start:worker": "tsx src/entrypoints/worker.ts",
+    "replay": "tsx src/entrypoints/replay.ts",
+    "report": "tsx src/entrypoints/report.ts",
+    "test": "tsx --test --test-concurrency=1 tests/*.test.ts",
+    "resolve-action": "tsx src/entrypoints/resolve-action.ts",
+    "config:init": "tsx src/entrypoints/init-config.ts"
+  },
+  "dependencies": {
+    "@hou-ge/contracts": "*",
+    "@earendil-works/pi-agent-core": "1.2.0",
+    "@earendil-works/pi-ai": "1.2.0",
+    "@fastify/static": "10.1.6",
+    "fastify": "5.12.7",
+    "pg": "8.23.1",
+    "pg-boss": "12.38.0",
+    "zod": "4.6.5",
+    "luxon": "3.7.2",
+    "tsx": "4.23.13"
+  },
+  "devDependencies": {
+    "@types/pg": "8.23.1",
+    "@types/luxon": "3.7.6"
+  }
+}
