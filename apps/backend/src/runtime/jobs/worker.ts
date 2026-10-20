@@ -12,6 +12,7 @@ import { generateReport } from "../../services/reports/generate.js";
 import { deliverNotifications } from "../../services/reminders/notify.js";
 import type { Period } from "@hou-ge/contracts";
 import { resolveAction } from "../../services/actions/resolve.js";
+import { pollFailed,pollSucceeded,restorePollState,type PollHealth } from "./poll-health.js";
 
 export async function startWorker(initial: Config, pool: Pool,
   latestConfig: () => Config = () => initial) {
@@ -21,7 +22,9 @@ export async function startWorker(initial: Config, pool: Pool,
   const boss = new PgBoss(initial.runtime.databaseUrl);
   const controller = new AbortController();
   const tasks: Promise<unknown>[] = [];
-  const runtime: {login:string;mode:string;heartbeat?:string;lastError?:string} = {login:"",mode:"dry-run"};
+  const runtime: {login:string;mode:string;heartbeat?:string;lastError?:string;feishu:PollHealth} = {
+    login:"",mode:"dry-run",feishu:{status:"starting",consecutiveFailures:0}
+  };
   async function saveRuntime(error?: unknown) {
     runtime.heartbeat = new Date().toISOString();
     if (error) runtime.lastError = redact(initial,error);
@@ -29,6 +32,8 @@ export async function startWorker(initial: Config, pool: Pool,
       ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated_at=now()`,[JSON.stringify(runtime)]);
   }
   try {
+    const previous=(await pool.query("SELECT data FROM runtime_status WHERE id=true")).rows[0]?.data;
+    Object.assign(runtime,restorePollState(previous));
     if (initial.feishu.identity === "user") await verifyUser(initial);
     const github = new GitHub(initial);
     await github.initialize();
@@ -105,12 +110,13 @@ export async function startWorker(initial: Config, pool: Pool,
         (hasPrLinks ? "重复消息，无需重复处理" : "无有效PR链接或重复失效修订，不保存聊天正文");
       monitor(`${inserted ? "消息已入库并排队" : "消息跳过"} ${source} event=${event.id} reason=${reason}`);
     };
-    function loop(seconds: number, task: () => Promise<void>) {
+    function loop(seconds: number, task: () => Promise<void>, polling=false) {
       tasks.push((async () => {
         while (!controller.signal.aborted) {
           try { await task(); } catch (error) {
             console.error(redact(initial,error));
-            await saveRuntime(error).catch(() => {});
+            if(polling) runtime.feishu=pollFailed(runtime.feishu,redact(initial,error));
+            await saveRuntime(polling ? undefined : error).catch(() => {});
           }
           if (controller.signal.aborted) break;
           await new Promise<void>(resolve => {
@@ -138,6 +144,7 @@ export async function startWorker(initial: Config, pool: Pool,
     });
     loop(initial.feishu.messageSource.pollIntervalSeconds,async () => {
       const config = latestConfig();
+      const failures:string[]=[];
       for (const chatId of config.feishu.chatIds) {
         const row = (await pool.query("SELECT until_at FROM chat_cursors WHERE chat_id=$1",[chatId])).rows[0];
         if (!row) {
@@ -156,10 +163,13 @@ export async function startWorker(initial: Config, pool: Pool,
           monitor(`轮询成功 chat=${chatId} fetched=${messages.length} durationMs=${Date.now()-began} cursor=${end.toISOString()} nextPollIn=${initial.feishu.messageSource.pollIntervalSeconds}s`);
         } catch (error) {
           console.error(`[Feishu] ${new Date().toISOString()} 轮询失败 chat=${chatId} durationMs=${Date.now()-began} 游标未推进，将在后续轮询重试 error=${redact(config,error)}`);
-          throw error;
+          failures.push(`chat=${chatId}: ${redact(config,error)}`);
         }
       }
-    });
+      if(failures.length)throw new Error(`Feishu polling failed for ${failures.length} chat(s):\n${failures.join("\n")}`);
+      runtime.feishu=pollSucceeded(runtime.feishu);
+      await saveRuntime();
+    },true);
     loop(initial.github.syncIntervalSeconds,async () => {
       const config = latestConfig();
       const currentGitHub = new GitHub(config);

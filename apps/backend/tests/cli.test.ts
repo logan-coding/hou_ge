@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import {mkdtemp,writeFile,chmod,rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {testConfig} from "./fixtures.js";
+import {testConfig,mgetScript} from "./fixtures.js";
 import {runCli,listen,pullChat,cliEnv} from "../src/integrations/feishu/cli.js";
+import {readFile} from "node:fs/promises";
 const originalFetch=globalThis.fetch;
 before(()=>{globalThis.fetch=async()=>new Response(JSON.stringify({code:0,tenant_access_token:"fake-tenant-token",expire:7200}));});
 after(()=>{globalThis.fetch=originalFetch;});
@@ -40,13 +41,14 @@ test("user search uses local authorization, explicit identity, and all pages",as
  const fake=await script(`
  if(process.env.LARKSUITE_CLI_APP_SECRET||process.env.LARKSUITE_CLI_APP_ID||process.env.LARKSUITE_CLI_TENANT_ACCESS_TOKEN)process.exit(3);
  if(process.env.LARKSUITE_CLI_STRICT_MODE!=="user"||process.env.TZ!=="Asia/Shanghai")process.exit(4);
+ ${mgetScript()}
  if(process.argv.includes("status")){console.log(JSON.stringify({appId:"test",identities:{user:{available:true,scope:"search:message"}}}));}
  else {if(!process.argv.includes("user")||!process.argv.includes("+messages-search"))process.exit(5);
  if(process.argv.some(arg=>/\\.\\d{3}Z$/.test(arg)))process.exit(8);
  const second=process.argv.includes("--page-token");console.log(JSON.stringify({ok:true,identity:"user",data:{messages:[{message_id:second?"om_two":"om_one"}],has_more:!second,page_token:second?undefined:"next"}}));}
  `);
  config.feishu.cliPath=fake.path;
- try{assert.deepEqual(await pullChat(config,"oc_test",new Date(0),new Date()),[{message_id:"om_one"},{message_id:"om_two"}]);}
+ try{assert.deepEqual((await pullChat(config,"oc_test",new Date(0),new Date())).map(raw=>(raw as {message_id:string}).message_id),["om_one","om_two"]);}
  finally{await fake.close();}
 });
 test("user search rejects wrong app, expired authorization, incomplete pages and wrong identity",async()=>{
@@ -70,4 +72,57 @@ test("user search rejects wrong app, expired authorization, incomplete pages and
   config.feishu.cliPath=fake.path;
   try{await assert.rejects(pullChat(config,"oc_test",new Date(0),new Date()),/cursor not advanced/);}finally{await fake.close();}
  }
+});
+
+test("message search retries a transport failure on the same page",async()=>{
+ const config=testConfig();config.feishu.identity="user";config.feishu.messageSource.mode="search";
+ const fake=await script(`
+ ${mgetScript()}
+ const fs=require("node:fs");const countFile=process.argv[1]+".count";
+ if(process.argv.includes("status")){
+   console.log(JSON.stringify({appId:"test",identities:{user:{available:true,scope:"search:message"}}}));
+ }else{
+   const count=fs.existsSync(countFile)?Number(fs.readFileSync(countFile,"utf8")):0;
+   fs.writeFileSync(countFile,String(count+1));
+   if(count===0){
+     console.error(JSON.stringify({ok:false,error:{type:"network",subtype:"transport",message:"lookup open.feishu.cn: no such host"}}));process.exit(4);
+   }
+   console.log(JSON.stringify({ok:true,identity:"user",data:{messages:[{message_id:"om_recovered"}],has_more:false}}));
+ }`);
+ config.feishu.cliPath=fake.path;
+ try{
+  assert.deepEqual((await pullChat(config,"oc_test",new Date(0),new Date())).map(raw=>(raw as {message_id:string}).message_id),["om_recovered"]);
+  assert.equal(await readFile(fake.path+".count","utf8"),"2");
+ }finally{await fake.close();}
+});
+test("runCli never retries a write even if it reports a transport failure",async()=>{
+ const config=testConfig();const fake=await script(`
+ const fs=require("node:fs");const path=process.argv[1]+".count";
+ fs.appendFileSync(path,"1");
+ console.log(JSON.stringify({ok:false,error:{type:"network",subtype:"transport",message:process.env.LARKSUITE_CLI_APP_SECRET}}));
+ process.exit(4);`);
+ config.feishu.cliPath=fake.path;
+ try{
+  await assert.rejects(runCli(config,["im","+message-send","--as","bot"]),error=>{
+    assert.match((error as Error).message,/REDACTED/);
+    assert.ok(!(error as Error).message.includes(config.feishu.appSecret));return true;
+  });
+  assert.equal(await readFile(fake.path+".count","utf8"),"1");
+ }finally{await fake.close();}
+});
+test("search rejects incomplete original metadata instead of returning minute-precision shortcuts",async()=>{
+ const config=testConfig();config.feishu.identity="user";config.feishu.messageSource.mode="search";
+ const fake=await script(`
+ if(process.argv.includes("status")){
+  console.log(JSON.stringify({appId:"test",identities:{user:{available:true,scope:"search:message"}}}));
+ }else if(process.argv[2]==="api"){
+  if(process.argv[3]!=="GET"||process.argv[4]!=="/open-apis/im/v1/messages/mget")process.exit(9);
+  console.log(JSON.stringify({ok:true,identity:"user",data:{items:[]}}));
+ }else console.log(JSON.stringify({ok:true,identity:"user",data:{messages:[{
+  chat_id:"oc_test",message_id:"om_missing",create_time:"2026-10-19 18:18",
+  content:"https://github.com/example/project/pull/123"
+ }],has_more:false}}));`);
+ config.feishu.cliPath=fake.path;
+ try{await assert.rejects(pullChat(config,"oc_test",new Date(0),new Date()),/metadata; cursor not advanced/);}
+ finally{await fake.close();}
 });

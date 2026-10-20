@@ -5,7 +5,17 @@ export function requestRefs(content: string): PrRef[] {
 }
 export function extractRefs(content: string): PrRef[] {
   const found = new Map<string, PrRef>();
-  for (const m of content.matchAll(/https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)/g)) {
+  for (const token of content.matchAll(/https?:\/\/[^\s<>"'`()\[\]，。！？；：（）【】、]+/gi)) {
+    const candidate=token[0].replace(/[.,!?;:]+$/,"");
+    // Do not accept a different PR produced by URL dot-segment normalization.
+    const address=candidate.split(/[?#]/)[0];
+    if(address.includes("%") || address.includes("\\") || /\/\.{1,2}(?:\/|$)/.test(address))continue;
+    let url:URL;
+    try{url=new URL(candidate);}catch{continue;}
+    if(url.protocol!=="https:" || url.hostname!=="github.com" ||
+        url.port || url.username || url.password)continue;
+    const m=url.pathname.match(/^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:\/(?:files|changes|commits|checks)(?:\/[0-9a-f]{7,64})?)?\/?$/i);
+    if(!m || [m[1],m[2]].some(value=>[".",".."].includes(value)))continue;
     const number = Number(m[3]);
     if (!Number.isSafeInteger(number) || number <= 0) continue;
     const ref = { owner: m[1].toLowerCase(), repo: m[2].toLowerCase(), number };

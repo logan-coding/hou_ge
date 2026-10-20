@@ -1,7 +1,7 @@
 import type { Pool } from "pg";
 import type { Config } from "../../config/load.js";
 import { redact } from "../../config/load.js";
-import { getMessage,isCurrentMessage } from "../../db/messages.js";
+import { getMessage,isCurrentMessage,sourceLockKey } from "../../db/messages.js";
 import type { GitHubPort } from "../../integrations/github/client.js";
 import { allowed, ineligible, currentApproval, extractRefs } from "./rules.js";
 import { identifyRequest } from "./identify.js";
@@ -35,7 +35,8 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
     let sha = "", status = "failed", reason = "", prState = "", title = "";
     let reviewId: number | null = null;
     const mode = live ? "live" : "dry-run";
-    let targetLocked = false, controlsLocked = false;
+    let targetLocked = false, controlsLocked = false, sourceLocked = false;
+    const sourceKey=sourceLockKey(event.chatId,event.messageId);
     log(`核对PR target=${ref.owner}/${ref.repo}#${ref.number} login=${github.login}`);
     try {
       await client.query("SELECT pg_advisory_lock(hashtextextended($1,0))", [key]);
@@ -71,7 +72,7 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
               [ref.owner,ref.repo,ref.number,github.login]);
             const previous = await client.query(`SELECT status FROM pr_actions
               WHERE event_id=$1 AND owner=$2 AND repo=$3 AND pr_number=$4
-              AND lower(login)=lower($5) AND mode='live' AND status='approved' LIMIT 1`,
+              AND lower(login)=lower($5) AND mode='live' AND status IN ('approved','already-approved') LIMIT 1`,
               [eventId,ref.owner,ref.repo,ref.number,github.login]);
             if (unresolved.rowCount) {
               status = unresolved.rows[0].event_id === eventId ? "uncertain" : "skipped";
@@ -80,6 +81,11 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
               status = "skipped"; reason = "same request already executed; new request required";
             } else {
               const latest = await github.pull(ref);
+              // Source revisions take the exclusive transaction lock on this same key.
+              // Keep this lock through the persisted result so an accepted edit cannot
+              // slip between the final version check and the remote approval.
+              await client.query("SELECT pg_advisory_lock_shared(hashtextextended($1,0))",[sourceKey]);
+              sourceLocked=true;
               const finalConfig = latestConfig();
               if (!(await isCurrentMessage(client,eventId))) {
                 status = "skipped"; reason = "source-superseded";
@@ -129,11 +135,11 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
           ON CONFLICT(event_id,owner,repo,pr_number,head_sha,login,mode)
           DO UPDATE SET
-          status=CASE WHEN pr_actions.status='approved' THEN pr_actions.status ELSE excluded.status END,
-          review_id=CASE WHEN pr_actions.status='approved' THEN pr_actions.review_id ELSE excluded.review_id END,
-          reason=CASE WHEN pr_actions.status='approved' THEN pr_actions.reason ELSE excluded.reason END,
+          status=CASE WHEN pr_actions.status IN ('approved','already-approved') THEN pr_actions.status ELSE excluded.status END,
+          review_id=CASE WHEN pr_actions.status IN ('approved','already-approved') THEN pr_actions.review_id ELSE excluded.review_id END,
+          reason=CASE WHEN pr_actions.status IN ('approved','already-approved') THEN pr_actions.reason ELSE excluded.reason END,
           pr_state=excluded.pr_state,title=excluded.title,updated_at=now(),
-          processed_at=CASE WHEN pr_actions.status='approved' THEN pr_actions.processed_at ELSE now() END
+          processed_at=CASE WHEN pr_actions.status IN ('approved','already-approved') THEN pr_actions.processed_at ELSE now() END
           RETURNING status,reason`,
           [eventId,ref.owner,ref.repo,ref.number,sha,github.login,mode,status,reviewId,reason,prState,title]);
         log(`处理结果 target=${ref.owner}/${ref.repo}#${ref.number} mode=${mode} status=${saved.rows[0].status} head=${sha || "unknown"} reason=${JSON.stringify(redact(initial,saved.rows[0].reason || saved.rows[0].status))}`);
@@ -144,6 +150,7 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
         }
       } finally {
         try {
+          if (sourceLocked) await client.query("SELECT pg_advisory_unlock_shared(hashtextextended($1,0))",[sourceKey]);
           if (controlsLocked) await client.query("SELECT pg_advisory_unlock_shared($1)",[controlLock]);
           if (targetLocked) await client.query("SELECT pg_advisory_unlock(hashtextextended($1,0))", [key]);
           client.release();

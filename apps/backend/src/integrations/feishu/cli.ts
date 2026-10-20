@@ -3,6 +3,8 @@ import { createInterface } from "node:readline";
 import type { Config } from "../../config/load.js";
 import { redact } from "../../config/load.js";
 import { tenantToken,tokenRefreshDelay } from "./token.js";
+import { CliError,retryMessageRead } from "./read-retry.js";
+import { hydrateMessages } from "./message-metadata.js";
 
 export function cliEnv(config: Config, identity: "bot" | "user" = config.feishu.identity): NodeJS.ProcessEnv {
   const env = { ...process.env };
@@ -51,7 +53,21 @@ export async function runCli(config: Config, args: string[]): Promise<unknown> {
       clearTimeout(timer);
       clearTimeout(killTimer);
       if (failure) return reject(failure);
-      if (code !== 0) return reject(new Error(redactOutput(`CLI exit=${code}: ${stderr || stdout}`)));
+      if (code !== 0) {
+        let category:string|undefined,subtype:string|undefined;
+        // Some CLI versions write their failure envelope to stderr, others to stdout.
+        for(const output of [stdout,stderr]){
+          try {
+            const envelope=JSON.parse(output);
+            if(envelope?.ok===false && typeof envelope.error?.type==="string"){
+              category=envelope.error.type;
+              subtype=envelope.error.subtype;
+              break;
+            }
+          } catch {}
+        }
+        return reject(new CliError(redactOutput(`CLI exit=${code}: ${stderr || stdout}`),code,category,subtype));
+      }
       try {
         let envelope;
         try { envelope = JSON.parse(stdout); }
@@ -137,6 +153,10 @@ export async function verifyUser(config: Config) {
   }
 }
 export async function pullChat(config: Config, chatId: string, start: Date, end: Date) {
+  const identity=config.feishu.identity;
+  const originals=(messages:unknown[])=>hydrateMessages(messages,chatId,ids=>
+    retryMessageRead(()=>runCli(config,["api","GET","/open-apis/im/v1/messages/mget",
+      "--as",identity,"--params",JSON.stringify({message_ids:ids}),"--format","json"])),identity);
   if (config.feishu.messageSource.mode === "search") {
     await verifyUser(config);
     const messages: unknown[] = [];
@@ -144,11 +164,11 @@ export async function pullChat(config: Config, chatId: string, start: Date, end:
     let token = "";
     for (let page = 0; page < 1000; page++) {
       // Search rejects fractional seconds despite ISO 8601 validity.
-      const envelope = await runCli(config,["im","+messages-search","--as","user",
+      const envelope = await retryMessageRead(()=>runCli(config,["im","+messages-search","--as","user",
         "--chat-id",chatId,"--start",start.toISOString().replace(/\.\d{3}Z$/,"Z"),
         "--end",end.toISOString().replace(/\.\d{3}Z$/,"Z"),
         "--page-size","30","--no-reactions","--format","json",
-        ...(token ? ["--page-token",token] : [])]) as {
+        ...(token ? ["--page-token",token] : [])])) as {
           identity?: string; data?: { messages?: unknown[]; has_more?: boolean; page_token?: string; notice?: string };
           meta?: { pagination?: { complete?: boolean } } };
       const data = envelope.data;
@@ -157,17 +177,17 @@ export async function pullChat(config: Config, chatId: string, start: Date, end:
         throw new Error("Incomplete or malformed user search; cursor not advanced");
       }
       messages.push(...data.messages);
-      if (!data.has_more) return messages;
+      if (!data.has_more) return originals(messages);
       if (!data.page_token || seen.has(data.page_token)) throw new Error("Invalid search pagination; cursor not advanced");
       token = data.page_token;
       seen.add(token);
     }
     throw new Error("Search page limit exceeded; cursor not advanced");
   }
-  const envelope = await runCli(config, ["im", "+chat-messages-list", "--as", "bot",
+  const envelope = await retryMessageRead(()=>runCli(config, ["im", "+chat-messages-list", "--as", "bot",
     "--chat-id", chatId, "--start", start.toISOString(), "--end", end.toISOString(),
     "--order", "asc", "--page-size", "50", "--page-all", "--page-limit", "1000",
-    "--no-reactions", "--format", "json"]) as {
+    "--no-reactions", "--format", "json"])) as {
       data: { messages?: unknown[]; has_more?: boolean };
       meta?: { pagination?: { complete?: boolean } };
     };
@@ -175,5 +195,5 @@ export async function pullChat(config: Config, chatId: string, start: Date, end:
     throw new Error("Incomplete history pagination; cursor not advanced");
   }
   if (!Array.isArray(envelope.data.messages)) throw new Error("Missing history messages array; cursor not advanced");
-  return envelope.data.messages;
+  return originals(envelope.data.messages);
 }

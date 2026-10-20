@@ -6,6 +6,7 @@ export type MessageEvent = {
   content: string;
   createdAt: string;
   updatedAt?: string;
+  metadataVersion?: 1;
 };
 export type PrRef = { owner: string; repo: string; number: number };
 export type WorkStatus =
@@ -24,3 +25,11 @@ export type WorkSuggestion = {
   evidence: string;
 };
 export type Period = "daily" | "weekly" | "monthly";
+export type PollHealth = {
+  status: "starting" | "healthy" | "error";
+  consecutiveFailures: number;
+  lastSuccessAt?: string;
+  lastError?: string;
+  lastErrorAt?: string;
+  recoveredAt?: string;
+};

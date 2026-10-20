@@ -5,6 +5,23 @@ import { randomUUID } from "node:crypto";
 import { schema,root } from "../src/config/load.js";
 import type { GitHubPort,Review,Pull } from "../src/integrations/github/client.js";
 export const databaseUrl=process.env.TEST_DATABASE_URL;
+// A fixed original-API snapshot lets search subprocess tests distinguish repeat
+// delivery from an actual message edit.
+export function mgetScript() {
+  return `
+if(process.argv[2]==="api"){
+ const fs=require("node:fs"),path=process.argv[1]+".created";
+ const time=fs.existsSync(path)?fs.readFileSync(path,"utf8"):String(Date.now());
+ fs.writeFileSync(path,time);
+ const ids=JSON.parse(process.argv[process.argv.indexOf("--params")+1]).message_ids;
+ console.log(JSON.stringify({ok:true,identity:"user",data:{items:ids.map(id=>({
+  message_id:id,chat_id:"oc_test",create_time:time,update_time:time,deleted:false,
+  sender:{id:"ou_test",sender_type:"user"},
+  body:{content:JSON.stringify({text:"https://github.com/example/project/pull/123"})}
+ }))}}));process.exit(0);
+}
+`;
+}
 export function testConfig() {
   return schema.parse({schemaVersion:1,
     feishu:{cliPath:"unused",brand:"feishu",identity:"bot",appId:"test",appSecret:"fake-secret",

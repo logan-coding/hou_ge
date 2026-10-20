@@ -65,3 +65,23 @@ test("only current-message valid PR links are targets; multiple links deduplicat
  assert.deepEqual(requestRefs(`${link}/changes ${link} https://github.com/Other/Repo/pull/456`),[
   {owner:"flickering",repo:"ahamath",number:123},{owner:"other",repo:"repo",number:456}]);
 });
+test("PR URLs require the exact host, complete numeric segment and a recognized PR view",()=>{
+ for(const url of [
+  "https://github.com/example/project/pull/123oops",
+  "https://github.com/example/project/pull/123.5",
+  "https://github.com/example/project/pull/123/invalid",
+  "https://github.com/example/project/pull/123/filesoops",
+  "https://github.com/example/project/pull/123%2Foops",
+  "https://github.com/example/project/pull/123/../124",
+  "https://github.com/example/project/pull/123/%2e%2e/124",
+  "https://%67ithub.com/example/project/pull/123",
+  "https://github.com.evil.com/example/project/pull/123",
+  "https://evil.example/https://github.com/example/project/pull/123",
+  "https://github.com@evil.example/example/project/pull/123"
+ ])assert.deepEqual(requestRefs(url),[],url);
+ for(const suffix of ["","/","/files","/changes","/commits","/checks","?tab=files","#discussion_r1"]){
+  assert.deepEqual(requestRefs(`https://github.com/example/project/pull/123${suffix}`),
+   [{owner:"example",repo:"project",number:123}],suffix);
+ }
+ assert.equal(requestRefs("PR（https://github.com/example/project/pull/123），请处理。").length,1);
+});

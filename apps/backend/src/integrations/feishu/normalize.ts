@@ -29,7 +29,7 @@ export function normalizeMessage(raw: unknown, fallbackChat = ""): MessageEvent 
   const senderValue = m.sender_id ?? sender.sender_id ?? sender.id;
   const senderId = typeof senderValue === "string" ? senderValue :
     String(object(senderValue).open_id ?? object(senderValue).user_id ?? "");
-  const content = text(m.content ?? object(m.body).content ?? "");
+  const content = m.deleted===true ? "" : text(m.content ?? object(m.body).content ?? "");
   const time = String(m.create_time ?? m.timestamp ?? "");
   const number = Number(time);
   const date = /^\d+$/.test(time) ? new Date(number < 1e12 ? number * 1000 : number) : /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(time) ?
@@ -43,5 +43,6 @@ export function normalizeMessage(raw: unknown, fallbackChat = ""): MessageEvent 
       new Date(String(m.update_time));
   if (!Number.isFinite(update.getTime())) throw new Error("Invalid Feishu revision time");
   const id = createHash("sha256").update(`${chatId}:${messageId}:${revision}`).digest("hex");
-  return { id, chatId, messageId, senderId, content, createdAt: date.toISOString(),updatedAt:update.toISOString() };
+  return { id, chatId, messageId, senderId, content, createdAt: date.toISOString(),updatedAt:update.toISOString(),
+    ...(m.__houGeMetadataVersion===1 ? {metadataVersion:1 as const} : {}) };
 }
