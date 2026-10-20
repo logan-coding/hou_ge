@@ -146,6 +146,47 @@ APPROVE_ENABLED=1 SEND_FEISHU=1 npm run start:worker
 
 恢复演练时，停止原 worker，再按第 5 节以两个开关均为 `0` 启动。仅保留一个 worker。
 
+### 6.1 macOS 长期运行：launchd
+
+完成前面的演练后，本机长期运行使用用户级 LaunchAgent。worker 在当前用户登录后自动启动，进程退出后由 launchd 拉起；电脑休眠或关机期间不处理任务。API 和 PostgreSQL 仍按各自方式运行。
+
+首次安装先进入项目并执行 `nvm use`。明确选择审批和通知模式，例如真实审批、关闭通知：
+
+```bash
+APPROVE_ENABLED=1 SEND_FEISHU=0 npm run worker:install
+```
+
+演练使用 `APPROVE_ENABLED=0 SEND_FEISHU=0`。安装只生成托管配置，不启动服务。需要先检查生成结果时，在安装命令末尾加 `-- --dry-run`，预览保存在 `.run/worker/LaunchAgent.preview.plist`。
+
+首次接管前，正常停止另一终端、旧后台进程或容器里的 worker，并确认进程退出。托管命令不会自动终止未托管实例；数据库锁被占用时会提示查看状态。之后统一使用：
+
+| 命令 | 行为 |
+| --- | --- |
+| `npm run worker:start` | 启用登录启动，启动并等待当前 PID 获得锁和发布就绪心跳；已经运行时返回原实例状态 |
+| `npm run worker:stop` | 禁用登录启动并正常停止；下次 `worker:start` 恢复 |
+| `npm run worker:restart` | 先停止并等待原进程退出，再按保存的模式启动 |
+| `npm run worker:status` | 查看托管进程、数据库锁、历史心跳、审批/通知模式和飞书读取状态 |
+| `npm run worker:logs` | 输出最近日志并持续跟随；Ctrl+C 只退出查看 |
+| `npm run worker:uninstall` | 停止并卸载托管配置，保留日志、业务数据和接入配置 |
+
+状态中的心跳和飞书结果是最近一次上报；未匹配当前托管 PID 或锁已释放时会明确标注历史状态，避免将上一个实例的健康状态当作当前状态。启动就绪表示进程持锁并完成 worker 初始化，飞书能否成功读取仍需查看其独立状态。启动等待超时后 LaunchAgent 仍会继续尝试启动，可查看日志排查或使用 `worker:stop` 停止重试。
+
+本地安装设置保存在被 Git 忽略的 `config/worker.local.json`，仅包含项目、Node/CLI/接入配置路径和两个模式开关。启动固定使用安装时的 Node 24 路径、工作目录和 CLI 搜索路径，不依赖终端的 nvm 初始化。飞书继续使用同一 macOS 用户的 CLI 凭证。真实接入凭据保留在原配置与 CLI 凭证存储，不复制进 plist。
+
+LaunchAgent 位于 `~/Library/LaunchAgents/com.hou-ge.worker.<项目路径摘要>.plist`，日志位于 `.run/worker/stdout.log` 和 `.run/worker/stderr.log`。安装配置、plist 和新日志限制为当前用户可读写。日志持续追加，按本机运维安排归档；旧启动方式的日志文件保留。退出重试间隔为 30 秒，正常停止给进程最多 180 秒退出；停止命令超时不会启动替代实例。数据库单实例锁继续防止不同入口同时处理任务。
+
+更改审批或通知开关，先停止，再重新安装并启动：
+
+```bash
+npm run worker:stop
+APPROVE_ENABLED=0 SEND_FEISHU=0 npm run worker:install
+npm run worker:start
+```
+
+以后仅给 `worker:start` / `worker:restart` 临时设置环境变量不会改变保存的模式。升级 Node、变更 CLI 安装路径、移动项目或更换接入配置路径时也需停止后重新安装。移动项目前先在旧路径执行 `worker:uninstall`，避免旧路径的登录任务继续尝试启动。业务接入配置的热更新规则保持不变。
+
+托管后直接对 worker 发送信号可能触发自动拉起，日常停止统一使用 `worker:stop`。手动删除业务历史前同样先执行 `worker:stop`，保持 API 可用，删除完成后执行 `worker:start`。
+
 ## 7. 报告与异常恢复
 
 飞书消息读取遇到 CLI `network/transport` 错误时，先按 1、3、7 秒加少量随机延迟重试，最多重试 3 次；该机制只用于消息搜索与历史读取。授权、权限及消息格式错误不会这样重试，发送通知和批准 PR 也不会因该机制自动重发。重试耗尽后，保留原游标，等待下轮轮询补拉。
@@ -256,9 +297,9 @@ npm run build:web
 
 1. 在后台打开“数据管理”，选择截止日期（上海时间当天零点，不含当天）和数据类别，点击“预览删除范围”。预览不会删除数据。
 2. 查看可删除数量及受保护来源数。PR 历史关联删除链接、全部修订、识别、动作及已投递任务；报告须单独选择，通知类别仅清空已发送正文与错误信息。每次最多 500 条来源消息、500 份报告、500 条通知正文和 500 条独立已投递任务；来源关联任务另计。
-3. 自行备份后停止 worker。终端前台运行时使用 `Ctrl+C`，Compose 运行时使用 `docker compose -f deploy/docker-compose.yml stop worker`。仅在 Web 暂停助理不等于停止 worker。
+3. 自行备份后停止 worker。Mac 托管使用 `npm run worker:stop`；终端前台运行时使用 `Ctrl+C`；Compose 运行时使用 `docker compose -f deploy/docker-compose.yml stop worker`。仅在 Web 暂停助理不等于停止 worker。
 4. 保持 API 运行，刷新后台确认 worker 已停止；预览超过十分钟或数据发生变化时重新预览。输入“删除”，点击确认按钮，只执行本次预览。
-5. 完成后查看实际删除数量；若还有数据，需再次手动预览、确认。按原来的演练或真实模式重新启动 worker，相关开关按前文配置。
+5. 完成后查看实际删除数量；若还有数据，需再次手动预览、确认。Mac 托管执行 `npm run worker:start` 恢复保存的模式；其他方式按原来的演练或真实模式重新启动 worker，相关开关按前文配置。
 
 例如选择 `2026-10-01`，只考虑上海时间 `2026-10-01 00:00:00` 之前的数据，不包含 10 月 1 日当天。PR 来源还会检查其全部修订、处理记录和投递时间；仅消息发送得早，但近期有编辑或处理的，仍可能受保护。报告同时检查生成时间与周期结束时间，通知按创建时间、outbox 按投递时间筛选。
 
@@ -279,7 +320,7 @@ npm run build:web
 | `token_missing` / `no access token available for bot` | 当前后端会自动获取并注入 bot 令牌；确认使用修复后的代码，核对同一应用的 App ID／App Secret，再运行 doctor；无需用户 OAuth 登录 |
 | `230002: Bot/User can NOT be out of the chat` | bot 历史读取要求机器人在群内。免入群请使用 user/search，并完成同一应用的用户搜索授权；不能只给 bot 开通 search:message。详见接入配置第 2.3 节 |
 | GitHub 403/404 | 检查实际身份、目标仓库范围、组织审批及 Pull requests 写权限 |
-| `Another worker is already running` | 停止另一终端或容器里的 worker，只保留一个 |
+| `Another worker is already running` | 先用 `npm run worker:status` 核对；Mac 托管统一用 `worker:start` / `worker:restart`；首次接管需先停止另一终端或容器中的旧实例 |
 | 手动删除提示“请先停止 worker” | 停止实际 worker 进程或容器，保持 API 运行，再刷新页面；仅暂停审批不满足条件 |
 | 删除预览已过期或数据已变化 | 重新预览并核对数量，再输入“删除”；旧预览不能用于删除下一批 |
 | 较早的 PR 来源仍不可删除 | 检查 PR 是否已关闭/合并、是否有新修订或近期处理、未确认结果、未投递任务、未发通知或事项关联 |

@@ -3,12 +3,15 @@
 发现指定飞书群中的 GitHub PR 链接，核对 GitHub 状态后自动 Approve。支持 Web 记录、暂停与排除、异常核对、日／周／月报告；PR 目标直接按当前消息链接提取。
 
 - [运行指南](./docs/操作指南/PR审查助理运行.md)：环境、数据库、配置、演练、真实批准和恢复步骤。
+- [Mac 后台托管](./docs/操作指南/PR审查助理运行.md#61-macos-长期运行launchd)：登录后启动、退出后重启，统一管理 worker 状态和日志。
 - [后台手动删除](./docs/操作指南/PR审查助理运行.md#91-后台手动删除数据)：选择类别和截止日期、预览、输入“删除”确认；执行前停止 worker。
 - [配置说明](./docs/技术方案/接入配置.md)：全部字段、GitHub token 创建与生效方式。
 - [文档索引](./docs/README.md)：产品需求和技术设计。
 - [验证记录](./docs/验证记录/PR审查助理.md)：已完成检查与待验证边界。
 
 运行需要 Node.js 24；默认 dry-run。真实配置保存在被 Git 忽略的 `config/integrations.local.json`，用 `npm run config:init` 初始化。按运行指南完成数据库准备和演练，再开启真实批准。
+
+Mac 长期运行使用 `npm run worker:start`、`worker:stop`、`worker:restart`、`worker:status`、`worker:logs`。首次须按托管指南执行 `worker:install` 并明确审批、通知开关；后续使用保存的模式。`start:worker` 保留作终端前台演练入口。
 
 当前实现不做代码审查或合并；工作事项跟进助理仍处于设计阶段。
 

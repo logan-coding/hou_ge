@@ -13,16 +13,16 @@ import { deliverNotifications } from "../../services/reminders/notify.js";
 import type { Period } from "@hou-ge/contracts";
 import { resolveAction } from "../../services/actions/resolve.js";
 import { pollFailed,pollSucceeded,restorePollState,type PollHealth } from "./poll-health.js";
+import { acquireWorkerLease, WORKER_LEASE } from "./worker-lease.js";
 
 export async function startWorker(initial: Config, pool: Pool,
   latestConfig: () => Config = () => initial) {
-  const lease = await pool.connect();
-  const leaseResult = await lease.query("SELECT pg_try_advisory_lock(410162) AS acquired");
-  if (!leaseResult.rows[0].acquired) { lease.release(); throw new Error("Another worker is already running"); }
+  const lease = await acquireWorkerLease(pool);
   const boss = new PgBoss(initial.runtime.databaseUrl);
   const controller = new AbortController();
   const tasks: Promise<unknown>[] = [];
-  const runtime: {login:string;mode:string;heartbeat?:string;lastError?:string;feishu:PollHealth} = {
+  const runtime: {pid:number;startedAt:string;ready:boolean;sendFeishu:boolean;login:string;mode:string;heartbeat?:string;lastError?:string;feishu:PollHealth} = {
+    pid:process.pid,startedAt:new Date().toISOString(),ready:false,sendFeishu:process.env.SEND_FEISHU === "1",
     login:"",mode:"dry-run",feishu:{status:"starting",consecutiveFailures:0}
   };
   async function saveRuntime(error?: unknown) {
@@ -206,13 +206,15 @@ export async function startWorker(initial: Config, pool: Pool,
         }
       })());
     }
+    runtime.ready = true;
+    await saveRuntime();
     return async () => {
       monitor("监测正在停止");
       controller.abort();
       await Promise.allSettled(tasks);
       monitor("消息监测已停止");
       await boss.stop({ graceful: true, timeout: 60_000 });
-      await lease.query("SELECT pg_advisory_unlock(410162)");
+      await lease.query(`SELECT pg_advisory_unlock(${WORKER_LEASE})`);
       lease.release();
       await pool.end();
     };
@@ -220,7 +222,7 @@ export async function startWorker(initial: Config, pool: Pool,
     controller.abort();
     await Promise.allSettled(tasks);
     await boss.stop().catch(() => {});
-    await lease.query("SELECT pg_advisory_unlock(410162)");
+    await lease.query(`SELECT pg_advisory_unlock(${WORKER_LEASE})`);
     lease.release();
     await pool.end();
     throw error;

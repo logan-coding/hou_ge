@@ -29,7 +29,7 @@ for (const source of ["events","search"] as const) test(`real pg-boss plus ${sou
   assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM source_messages")).rows[0].n,1);
   assert.ok((await f.pool.query("SELECT count(*)::int AS n FROM outbox WHERE sent_at IS NOT NULL")).rows[0].n>=1);
   const second=new Pool({connectionString:databaseUrl});
-  try{await assert.rejects(startWorker(f.config,second),/already running/);}finally{await second.end();}
+  await assert.rejects(startWorker(f.config,second),/already running/);
  }finally{
   if(stop)await stop();
   globalThis.fetch=originalFetch;if(priorMode===undefined)delete process.env.APPROVE_ENABLED;else process.env.APPROVE_ENABLED=priorMode;
