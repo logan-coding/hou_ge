@@ -19,6 +19,6 @@ test("GitHub reviews paginate completely and approve pins the exact commit witho
  assert.equal(calls.length,3);assert.equal(calls[2].method,"POST");
  assert.equal((calls[2].body as {commit_id:string}).commit_id,"sha1");
  assert.equal((calls[2].body as {event:string}).event,"APPROVE");
- assert.match((calls[2].body as {body:string}).body,/Code was not reviewed/);
+ assert.equal((calls[2].body as {body:string}).body,"");
  assert.ok(calls.every(call=>!call.path.includes("merge")));
 });

@@ -5,6 +5,10 @@
 node_modules/
 dist/
 coverage/
+.cache/
+.vite/
+playwright-report/
+test-results/
 backups/
 *.log
 
@@ -30,6 +34,8 @@ backups/
 # OS/editor temporary files
 .DS_Store
 ._*
+.idea/
+.vscode/
 *.swp
 *.swo
 *~

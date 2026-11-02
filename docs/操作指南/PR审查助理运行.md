@@ -77,7 +77,7 @@ docker compose -f deploy/docker-compose.yml exec postgres pg_isready -U hou_ge -
 
 1. 飞书 `appId`、`appSecret`、至少一个真实群 ID 到 `chatIds`。默认免入群方案为 `identity="user"`、`messageSource.mode="search"`，需在同一操作系统账号下为同一应用执行 `lark-cli auth login --scope "search:message"`。bot/events 方案则需机器人入群、群消息权限及订阅 `im.message.receive_v1`。详情见[飞书接入](../技术方案/接入配置.md#2-飞书字段)。
 2. 按[GitHub token 创建步骤](../技术方案/接入配置.md#31-创建并填写-githubauthtoken)填写 `github.auth.token`，首次将 `github.repositories` 限定为允许测试的仓库。
-3. 核对第 2 节准备的数据库地址，保存 `runtime.webToken` 用于网页登录。本机 `runtime.host` 使用 `127.0.0.1`，端口默认 3000。
+3. 核对第 2 节准备的数据库地址，保存 `runtime.webToken` 用于网页登录。本机 `runtime.host` 使用 `127.0.0.1`，API 端口默认 18317。
 4. 首次保持 `model.enabled=false`、`feishu.notifications.chatId=""`。模型和通知后续按需开启。
 
 完整类型、必填项、环境变量与修改生效方式见[配置字段说明](../技术方案/接入配置.md)。真实配置已被 Git 忽略，不填入示例文件、文档或聊天。
@@ -119,7 +119,7 @@ nvm use
 APPROVE_ENABLED=0 SEND_FEISHU=0 npm run start:worker
 ```
 
-访问 `http://127.0.0.1:3000`，输入 `runtime.webToken`。确认 API 显示监听地址，worker 显示正确 GitHub 身份及 `DRY-RUN`，events 模式还应显示 CLI ready。
+访问 `http://127.0.0.1:18317`，输入 `runtime.webToken`。确认 API 显示监听地址，worker 显示正确 GitHub 身份及 `DRY-RUN`，events 模式还应显示 CLI ready。
 
 1. user/search 首次启动后等待进入下一分钟，再在关注群发送 `请 approve 完整GitHub-PR链接`，检查记录为 dry-run，GitHub 没有增加批准。
 2. 发送普通 PR 链接、列表外仓库及重复消息，核对是否符合规则。
@@ -201,6 +201,10 @@ Web 单独显示飞书读取状态：失败时展示失败时间、连续失败�
 
 若出现 `lookup open.feishu.cn: no such host`，在 worker 所在机器检查 `dscacheutil -q host -a name open.feishu.cn`（macOS）或 `nslookup open.feishu.cn`，再运行 `npm run doctor` 验证实际消息读取。持续失败时排查 DNS、网络切换和 VPN；对比其他经网络管理员允许的 DNS 后再调整，不把服务 IP 写死到 hosts。
 
+PR 助理的“统计”按上海时间的来源接收日期，对当前仍保留的已识别 PR 按仓库和编号去重，并按 GitHub PR 创建者汇总；它不是仓库全部新建 PR 的统计。创建者未知的 PR 单独计数。手动删除历史后，实时统计只覆盖现存明细。点击创建者可查看包含其 PR 的来源记录，一条来源包含多个 PR 时会同时展示其他关联结果。
+
+使用创建者统计前执行 `npm run db:migrate` 应用 `008_pr_authors.sql`，然后按当前部署方式重新启动 API 和 worker；启动 worker 前确认保存的演练／真实批准模式。新查询的 PR 会保存创建者信息。统计页的“补全历史作者”仅在手动确认后按批读取 GitHub，每次最多处理 100 个有动作记录的 PR；可继续执行下一批。无动作记录、无权限或无法访问的 PR 仍显示未知，补全中断可重试。
+
 报告可在 Web 生成，也可运行：
 
 ```bash
@@ -232,7 +236,7 @@ npm run replay -- --message-id om_真实消息ID
 
 先完成第 1、3 节；数据库由 Compose 创建，无需在宿主机执行第 4 节或安装 CLI。确认 Docker 可用、数据库端口可用，并停止宿主机上的 API/worker。
 
-在本地配置中将数据库地址设为 `postgres://hou_ge:hou_ge_dev@postgres:5432/hou_ge`、`runtime.host` 设为 `0.0.0.0`、端口设为 3000。容器访问数据库始终使用内部服务名 `postgres` 和端口 5432。
+在本地配置中将数据库地址设为 `postgres://hou_ge:hou_ge_dev@postgres:5432/hou_ge`、`runtime.host` 设为 `0.0.0.0`、端口设为 18317。容器访问数据库始终使用内部服务名 `postgres` 和端口 5432。
 
 ```bash
 docker compose -f deploy/docker-compose.yml --profile app build
@@ -251,7 +255,7 @@ APPROVE_ENABLED=1 SEND_FEISHU=0 docker compose -f deploy/docker-compose.yml --pr
 
 当前 Compose 是 bot 模式的本机练习配置；user/search 凭证存储未接入容器，请先采用本机运行。长期使用前，首次初始化时需让 `services.postgres.environment.POSTGRES_PASSWORD` 与本地配置的数据库密码一致；修改后的真实密码不要提交 Git。已有数据卷时需先在 PostgreSQL 中修改角色密码，仅修改 Compose 不会改变原密码，也不要删除数据卷解决连接失败。
 
-网页默认仅绑定宿主机 `127.0.0.1:3000`。远程访问可在自己电脑建立隧道：`ssh -N -L 13000:127.0.0.1:3000 user@实际服务器`，再访问本机 13000 端口。
+网页默认仅绑定宿主机 `127.0.0.1:18317`。远程访问可在自己电脑建立隧道：`ssh -N -L 18317:127.0.0.1:18317 user@实际服务器`，再访问本机 18317 端口。
 
 ## 9. 开发验证与备份
 
@@ -264,7 +268,7 @@ npm run typecheck
 npm run build:web
 ```
 
-不提供 `TEST_DATABASE_URL` 时数据库测试会 SKIP。测试使用模拟的 GitHub、飞书和通知，不替代真实接入验收；验证范围见[验证记录](../验证记录/PR审查助理.md)。开发网页可用 `npm run dev:web`，API 改端口时同步修改 `apps/web/vite.config.ts` 中的代理。
+不提供 `TEST_DATABASE_URL` 时数据库测试会 SKIP。测试使用模拟的 GitHub、飞书和通知，不替代真实接入验收；验证范围见[验证记录](../验证记录/PR审查助理.md)。开发网页可用 `npm run dev:web`，访问 `http://127.0.0.1:18173`；代理读取本地配置中的 API 端口，修改配置后需重启开发服务。
 
 容器数据库备份示例：
 

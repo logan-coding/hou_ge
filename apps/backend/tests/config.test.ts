@@ -39,7 +39,7 @@ test("config initialization preserves credentials and generates one private web 
   const args=[resolve(root,"node_modules/tsx/dist/cli.mjs"),resolve(root,"apps/backend/src/entrypoints/init-config.ts")];
   const options={env:{...process.env,HOU_GE_CONFIG:path}};
   await run(process.execPath,args,options);const first=JSON.parse(await readFile(path,"utf8"));
-  assert.equal(first.feishu.appSecret,"preserved-fake");assert.equal(first.github.auth.token,"preserved-fake-token");assert.ok(first.runtime.webToken.length>=24);
+  assert.equal(first.feishu.appSecret,"preserved-fake");assert.equal(first.github.auth.token,"preserved-fake-token");assert.ok(first.runtime.webToken.length>=24);assert.equal(first.runtime.port,18317);
   assert.equal((await stat(path)).mode&0o777,0o600);
   await run(process.execPath,args,options);assert.equal(JSON.parse(await readFile(path,"utf8")).runtime.webToken,first.runtime.webToken);
  }finally{await rm(dir,{recursive:true,force:true});}

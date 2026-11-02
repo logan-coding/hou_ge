@@ -1,7 +1,17 @@
 import type { Config } from "../../config/load.js";
 import type { PrRef } from "@hou-ge/contracts";
 export type Pull = { state: string; merged: boolean; draft: boolean;
-  user: { login: string }; head: { sha: string }; title: string };
+  user: { login: string; id?: number; avatar_url?: string }; head: { sha: string }; title: string };
+export function pullAuthor(pull: Pull) {
+  const user=pull.user;
+  if (!user || typeof user.login!=="string" || !Number.isSafeInteger(user.id) || !user.id || user.id<0) return null;
+  let avatar:string|null=null;
+  try {
+    const url=new URL(user.avatar_url ?? "");
+    if(url.protocol==="https:" && url.hostname==="avatars.githubusercontent.com" && !url.username && !url.password && !url.port) avatar=url.href;
+  } catch {}
+  return {id:String(user.id),login:user.login,avatar};
+}
 export type Review = { id: number; state: string; commit_id: string;
   user: { login: string } };
 export interface GitHubPort {
@@ -43,7 +53,7 @@ export class GitHub implements GitHubPort {
   approve(ref: PrRef, sha: string) {
     return this.request<Review>(this.path(ref)+"/reviews", "POST", {
       event: "APPROVE", commit_id: sha,
-      body: "Automatic approval requested in Feishu. Code was not reviewed by this assistant."
+      body: ""
     });
   }
 }

@@ -11,6 +11,8 @@
 
 运行需要 Node.js 24；默认 dry-run。真实配置保存在被 Git 忽略的 `config/integrations.local.json`，用 `npm run config:init` 初始化。按运行指南完成数据库准备和演练，再开启真实批准。
 
+本机 API 默认使用 `http://127.0.0.1:18317`；开发前端通过 `npm run dev:web` 启动，访问 `http://127.0.0.1:18173`，代理会读取本地配置的 API 端口。API 已在运行时无需再次启动。
+
 Mac 长期运行使用 `npm run worker:start`、`worker:stop`、`worker:restart`、`worker:status`、`worker:logs`。首次须按托管指南执行 `worker:install` 并明确审批、通知开关；后续使用保存的模式。`start:worker` 保留作终端前台演练入口。
 
 当前实现不做代码审查或合并；工作事项跟进助理仍处于设计阶段。

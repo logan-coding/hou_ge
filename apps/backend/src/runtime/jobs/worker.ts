@@ -5,7 +5,7 @@ import { redact } from "../../config/load.js";
 import { listen, pullChat, verifyUser } from "../../integrations/feishu/cli.js";
 import { normalizeMessage } from "../../integrations/feishu/normalize.js";
 import { storeMessage } from "../../db/messages.js";
-import { GitHub } from "../../integrations/github/client.js";
+import { GitHub,pullAuthor } from "../../integrations/github/client.js";
 import { processPr } from "../../agents/pr-approval/process.js";
 import { extractRefs } from "../../agents/pr-approval/rules.js";
 import { generateReport } from "../../services/reports/generate.js";
@@ -188,9 +188,12 @@ export async function startWorker(initial: Config, pool: Pool,
       for (const ref of rows) {
         try {
           const pr = await currentGitHub.pull(ref);
-          await pool.query(`UPDATE pr_actions SET pr_state=$4,synced_at=now(),title=$5
+          const author=pullAuthor(pr);
+          await pool.query(`UPDATE pr_actions SET pr_state=$4,synced_at=now(),title=$5,
+            author_id=COALESCE($6,author_id),author_login=COALESCE($7,author_login),
+            author_avatar_url=COALESCE($8,author_avatar_url)
             WHERE owner=$1 AND repo=$2 AND pr_number=$3`,
-            [ref.owner,ref.repo,ref.number,pr.merged ? "merged" : pr.state,pr.title]);
+            [ref.owner,ref.repo,ref.number,pr.merged ? "merged" : pr.state,pr.title,author?.id??null,author?.login??null,author?.avatar??null]);
         } catch (error) { console.error(redact(config,error)); }
       }
     });

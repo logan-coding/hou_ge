@@ -10,6 +10,7 @@ import { GitHub } from "../integrations/github/client.js";
 import { changeControl } from "../services/actions/controls.js";
 import { resolveAction } from "../services/actions/resolve.js";
 import { previewDeletion,deleteData } from "../services/data/manage.js";
+import {authorStatistics,backfillAuthors} from "../services/reports/author-statistics.js";
 export function buildApp(pool: Pool, current: () => Config) {
   const app = Fastify({logger:false,bodyLimit:32_768});
   app.addHook("onRequest",async (request,reply) => {
@@ -58,8 +59,109 @@ export function buildApp(pool: Pool, current: () => Config) {
   });
   app.get("/api/actions",async () => (await pool.query(`SELECT a.*,m.chat_id,m.message_id,m.sender_id,m.content AS source_content,
     m.created_at AS source_time FROM pr_actions a JOIN source_messages m ON m.id=a.event_id ORDER BY a.created_at DESC,a.id DESC LIMIT 200`)).rows);
+  app.get("/api/records",async request => {
+    const query=z.object({
+      q:z.string().trim().max(200).default(""),
+      status:z.enum(["","approved","already-approved","dry-run","skipped","failed","uncertain","executing"]).default(""),
+      from:z.iso.date().optional(),to:z.iso.date().optional(),
+      page:z.coerce.number().int().min(1).max(100000).default(1),
+      limit:z.coerce.number().int().min(1).max(100).default(25)
+    }).parse(request.query);
+    if (query.from && query.to && query.from>query.to) throw new z.ZodError([]);
+    const values:unknown[]=[];
+    const conditions:string[]=[];
+    const add=(value:unknown)=>{values.push(value);return `$${values.length}`;};
+    if(query.status) conditions.push(`a.status=${add(query.status)}`);
+    if(query.q) {
+      const term=add(`%${query.q.replace(/[\\%_]/g,"\\$&")}%`);
+      conditions.push(`(a.owner || '/' || a.repo || ' #' || a.pr_number::text ILIKE ${term} OR a.title ILIKE ${term} OR a.reason ILIKE ${term})`);
+    }
+    if(query.from) conditions.push(`a.created_at >= (${add(query.from)}::date::timestamp AT TIME ZONE 'Asia/Shanghai')`);
+    if(query.to) conditions.push(`a.created_at < ((${add(query.to)}::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')`);
+    const where=conditions.length ? ` WHERE ${conditions.join(" AND ")}` : "";
+    const from=` FROM pr_actions a JOIN source_messages m ON m.id=a.event_id${where}`;
+    const total=Number((await pool.query(`SELECT count(*)::int AS total${from}`,values)).rows[0].total);
+    const rows=(await pool.query(`SELECT a.*,m.chat_id,m.message_id,m.sender_id,m.content AS source_content,
+      m.created_at AS source_time${from} ORDER BY a.created_at DESC,a.id DESC LIMIT $${values.length+1} OFFSET $${values.length+2}`,
+      [...values,query.limit,(query.page-1)*query.limit])).rows;
+    return {items:rows,total,page:query.page,limit:query.limit,agentId:"pr-approval"};
+  });
   app.get("/api/messages",async () => (await pool.query(`SELECT m.*,r.status AS request_status,r.refs FROM source_messages m
     LEFT JOIN pr_requests r ON r.event_id=m.id ORDER BY received_at DESC LIMIT 200`)).rows);
+  app.get("/api/source-records",async request => {
+    const {page,limit}=z.object({
+      page:z.coerce.number().int().min(1).max(100000).default(1),
+      limit:z.coerce.number().int().min(1).max(100).default(25)
+    }).parse(request.query);
+    const total=Number((await pool.query("SELECT count(*)::int AS total FROM source_messages")).rows[0].total);
+    const items=(await pool.query(`SELECT m.id,m.chat_id,m.message_id,m.sender_id,m.content,m.received_at,
+      r.status AS request_status FROM source_messages m LEFT JOIN pr_requests r ON r.event_id=m.id
+      ORDER BY m.received_at DESC,m.id DESC LIMIT $1 OFFSET $2`,[limit,(page-1)*limit])).rows;
+    return {items,total,page,limit};
+  });
+  app.get("/api/pr-activity",async request => {
+    const query=z.object({
+      q:z.string().trim().max(200).default(""),
+      author:z.string().regex(/^(unknown|[1-9][0-9]{0,19})$/).optional(),
+      status:z.enum(["","no-action","approved","already-approved","dry-run","skipped","failed","uncertain","executing"]).default(""),
+      from:z.iso.date().optional(),to:z.iso.date().optional(),
+      page:z.coerce.number().int().min(1).max(100000).default(1),
+      limit:z.coerce.number().int().min(1).max(100).default(25)
+    }).parse(request.query);
+    if(query.from && query.to && query.from>query.to) throw new z.ZodError([]);
+    const values:unknown[]=[];
+    const conditions:string[]=[];
+    const add=(value:unknown)=>{values.push(value);return `$${values.length}`;};
+    if(query.status==="no-action") conditions.push("NOT EXISTS(SELECT 1 FROM pr_actions a WHERE a.event_id=m.id)");
+    else if(query.status) conditions.push(`EXISTS(SELECT 1 FROM pr_actions a WHERE a.event_id=m.id AND a.status=${add(query.status)})`);
+    if(query.author) {
+      const match=query.author==="unknown"?"author.author_id IS NULL":`author.author_id=${add(query.author)}`;
+      conditions.push(`EXISTS(SELECT 1 FROM pr_requests req
+        CROSS JOIN LATERAL jsonb_to_recordset(req.refs) AS ref(owner text,repo text,number bigint)
+        LEFT JOIN LATERAL (SELECT a.author_id FROM pr_actions a
+          WHERE lower(a.owner)=lower(ref.owner) AND lower(a.repo)=lower(ref.repo)
+            AND a.pr_number=ref.number AND a.author_id IS NOT NULL
+          ORDER BY a.updated_at DESC,a.id DESC LIMIT 1) author ON true
+        WHERE req.event_id=m.id AND req.status='identified' AND ${match})`);
+    }
+    if(query.q) {
+      const term=add(`%${query.q.replace(/[\\%_]/g,"\\$&")}%`);
+      conditions.push(`(m.content ILIKE ${term} OR EXISTS(SELECT 1 FROM pr_actions a WHERE a.event_id=m.id
+        AND (a.owner || '/' || a.repo || ' #' || a.pr_number::text ILIKE ${term} OR a.title ILIKE ${term} OR a.reason ILIKE ${term})))`);
+    }
+    if(query.from) conditions.push(`m.received_at >= (${add(query.from)}::date::timestamp AT TIME ZONE 'Asia/Shanghai')`);
+    if(query.to) conditions.push(`m.received_at < ((${add(query.to)}::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')`);
+    const where=conditions.length?` WHERE ${conditions.join(" AND ")}`:"";
+    const total=Number((await pool.query(`SELECT count(*)::int AS total FROM source_messages m${where}`,values)).rows[0].total);
+    const items=(await pool.query(`SELECT m.id,m.chat_id,m.message_id,m.sender_id,m.content,m.received_at,
+      r.status AS request_status,COALESCE((SELECT json_agg(json_build_object(
+        'id',a.id::text,'owner',a.owner,'repo',a.repo,'pr_number',a.pr_number,
+        'title',a.title,'status',a.status,'reason',a.reason,'mode',a.mode,'login',a.login,'author_login',latest_author.author_login,
+        'head_sha',a.head_sha,'pr_state',a.pr_state,'processed_at',a.processed_at,'review_id',a.review_id::text
+      ) ORDER BY a.created_at DESC,a.id DESC) FROM pr_actions a
+      LEFT JOIN LATERAL (SELECT known.author_login FROM pr_actions known
+        WHERE lower(known.owner)=lower(a.owner) AND lower(known.repo)=lower(a.repo)
+          AND known.pr_number=a.pr_number AND known.author_id IS NOT NULL
+        ORDER BY known.updated_at DESC,known.id DESC LIMIT 1) latest_author ON true
+      WHERE a.event_id=m.id),'[]'::json) AS actions
+      FROM source_messages m LEFT JOIN pr_requests r ON r.event_id=m.id${where}
+      ORDER BY m.received_at DESC,m.id DESC LIMIT $${values.length+1} OFFSET $${values.length+2}`,
+      [...values,query.limit,(query.page-1)*query.limit])).rows;
+    return {items,total,page:query.page,limit:query.limit};
+  });
+  app.get("/api/pr-author-statistics",async request => {
+    const {kind,date}=z.object({kind:z.enum(["daily","weekly"]),date:z.iso.date()}).parse(request.query);
+    return authorStatistics(pool,kind,date);
+  });
+  app.post("/api/pr-authors/backfill",async request => {
+    const {cursor}=z.object({cursor:z.object({
+      owner:z.string().regex(/^[a-z0-9_.-]+$/).max(100),
+      repo:z.string().regex(/^[a-z0-9_.-]+$/).max(100),
+      number:z.number().int().positive().safe()
+    }).nullable().optional()}).parse(request.body);
+    const config=current();
+    return backfillAuthors(pool,config,new GitHub(config),cursor??undefined);
+  });
   app.get("/api/notifications",async () => (await pool.query("SELECT * FROM notifications ORDER BY id DESC LIMIT 100")).rows);
   app.get("/api/reports",async () => (await pool.query("SELECT * FROM reports ORDER BY created_at DESC LIMIT 50")).rows);
   app.post("/api/data/preview",async request => previewDeletion(pool,request.body,current().runtime.webToken));

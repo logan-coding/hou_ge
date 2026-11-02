@@ -28,7 +28,7 @@
   "runtime": {
     "databaseUrl": "postgres://hou_ge:hou_ge_dev@127.0.0.1:5432/hou_ge",
     "host": "127.0.0.1",
-    "port": 3000,
+    "port": 18317,
     "webToken": "",
     "myName": "我"
   },

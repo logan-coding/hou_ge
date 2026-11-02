@@ -2,7 +2,7 @@ import type { Pool } from "pg";
 import type { Config } from "../../config/load.js";
 import { redact } from "../../config/load.js";
 import { getMessage,isCurrentMessage,sourceLockKey } from "../../db/messages.js";
-import type { GitHubPort } from "../../integrations/github/client.js";
+import {pullAuthor,type GitHubPort} from "../../integrations/github/client.js";
 import { allowed, ineligible, currentApproval, extractRefs } from "./rules.js";
 import { identifyRequest } from "./identify.js";
 import { blocked, controlLock } from "../../services/actions/controls.js";
@@ -33,6 +33,7 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
     const client = await pool.connect();
     const key = `${ref.owner}/${ref.repo}#${ref.number}:${github.login}`.toLowerCase();
     let sha = "", status = "failed", reason = "", prState = "", title = "";
+    let author:ReturnType<typeof pullAuthor>=null;
     let reviewId: number | null = null;
     const mode = live ? "live" : "dry-run";
     let targetLocked = false, controlsLocked = false, sourceLocked = false;
@@ -50,6 +51,8 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
         reason = stop ?? (!config.feishu.chatIds.includes(event.chatId) ? "outside-groups" : "outside-repositories");
       } else {
         const first = await github.pull(ref);
+        if (!first.user?.login) throw new Error("PR author unavailable; approval not attempted");
+        author=pullAuthor(first);
         sha = first.head.sha; title = first.title;
         prState = first.merged ? "merged" : first.state;
         const excluded = ineligible(first,github.login);
@@ -99,11 +102,14 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
                 status = "skipped"; reason = "state-or-version-changed; rechecking current version";
               } else {
                 await client.query(`INSERT INTO pr_actions
-                  (event_id,owner,repo,pr_number,head_sha,login,mode,status,pr_state,title)
-                  VALUES($1,$2,$3,$4,$5,$6,$7,'executing',$8,$9)
+                  (event_id,owner,repo,pr_number,head_sha,login,mode,status,pr_state,title,author_id,author_login,author_avatar_url)
+                  VALUES($1,$2,$3,$4,$5,$6,$7,'executing',$8,$9,$10,$11,$12)
                   ON CONFLICT(event_id,owner,repo,pr_number,head_sha,login,mode)
-                  DO UPDATE SET status='executing',updated_at=now()`,
-                  [eventId,ref.owner,ref.repo,ref.number,sha,github.login,mode,prState,title]);
+                  DO UPDATE SET status='executing',updated_at=now(),
+                    author_id=COALESCE(excluded.author_id,pr_actions.author_id),
+                    author_login=COALESCE(excluded.author_login,pr_actions.author_login),
+                    author_avatar_url=COALESCE(excluded.author_avatar_url,pr_actions.author_avatar_url)`,
+                  [eventId,ref.owner,ref.repo,ref.number,sha,github.login,mode,prState,title,author?.id??null,author?.login??null,author?.avatar??null]);
                 try {
                   const result = await github.approve(ref,sha);
                   if (result.state !== "APPROVED" || result.commit_id !== sha ||
@@ -131,17 +137,20 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
     } finally {
       try {
         const saved = await client.query(`INSERT INTO pr_actions
-          (event_id,owner,repo,pr_number,head_sha,login,mode,status,review_id,reason,pr_state,title)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+          (event_id,owner,repo,pr_number,head_sha,login,mode,status,review_id,reason,pr_state,title,author_id,author_login,author_avatar_url)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
           ON CONFLICT(event_id,owner,repo,pr_number,head_sha,login,mode)
           DO UPDATE SET
           status=CASE WHEN pr_actions.status IN ('approved','already-approved') THEN pr_actions.status ELSE excluded.status END,
           review_id=CASE WHEN pr_actions.status IN ('approved','already-approved') THEN pr_actions.review_id ELSE excluded.review_id END,
           reason=CASE WHEN pr_actions.status IN ('approved','already-approved') THEN pr_actions.reason ELSE excluded.reason END,
           pr_state=excluded.pr_state,title=excluded.title,updated_at=now(),
+          author_id=COALESCE(excluded.author_id,pr_actions.author_id),
+          author_login=COALESCE(excluded.author_login,pr_actions.author_login),
+          author_avatar_url=COALESCE(excluded.author_avatar_url,pr_actions.author_avatar_url),
           processed_at=CASE WHEN pr_actions.status IN ('approved','already-approved') THEN pr_actions.processed_at ELSE now() END
           RETURNING status,reason`,
-          [eventId,ref.owner,ref.repo,ref.number,sha,github.login,mode,status,reviewId,reason,prState,title]);
+          [eventId,ref.owner,ref.repo,ref.number,sha,github.login,mode,status,reviewId,reason,prState,title,author?.id??null,author?.login??null,author?.avatar??null]);
         log(`处理结果 target=${ref.owner}/${ref.repo}#${ref.number} mode=${mode} status=${saved.rows[0].status} head=${sha || "unknown"} reason=${JSON.stringify(redact(initial,saved.rows[0].reason || saved.rows[0].status))}`);
         if (["failed","uncertain"].includes(status)) {
           const noticeKey = `pr:${eventId}:${key}:${sha}:${mode}`;
