@@ -277,6 +277,57 @@ test("multiple PRs isolate permission failures and keep source, identity, title 
   assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM notifications")).rows[0].n,1);
  }finally{await f.close();}
 });
+test("retry after an unknown-head read failure repairs the original row instead of leaving it failed",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();const pull=g.github.pull;
+ try{
+  const event=message("unknown-head-retry");
+  await storeMessage(f.pool,f.config,event);
+  g.github.pull=async()=>{throw new Error("GitHub HTTP 404");};
+  await processPr(f.pool,f.config,g.github,event.id,true);
+  const failed=(await f.pool.query("SELECT * FROM pr_actions")).rows[0];
+  assert.equal(failed.status,"failed");
+  assert.equal(failed.head_sha,"");
+
+  g.github.pull=pull;
+  g.pull.state="closed";g.pull.merged=true;
+  await processPr(f.pool,f.config,g.github,event.id,true);
+
+  const repaired=(await f.pool.query("SELECT * FROM pr_actions")).rows;
+  assert.equal(repaired.length,1);
+  assert.equal(repaired[0].id,failed.id);
+  assert.equal(repaired[0].status,"skipped");
+  assert.equal(repaired[0].reason,"merged");
+  assert.equal(repaired[0].head_sha,"sha1");
+  assert.equal(repaired[0].pr_state,"merged");
+  assert.equal(g.writes(),0);
+ }finally{await f.close();}
+});
+test("retry removes an unknown-head failure artifact when the verified version already exists",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();
+ try{
+  const event=message("duplicate-unknown-head-retry");
+  await storeMessage(f.pool,f.config,event);
+  g.pull.state="closed";g.pull.merged=true;
+  await processPr(f.pool,f.config,g.github,event.id,true);
+  const verified=(await f.pool.query("SELECT * FROM pr_actions")).rows[0];
+  assert.equal(verified.status,"skipped");
+  assert.equal(verified.reason,"merged");
+
+  await f.pool.query(`INSERT INTO pr_actions
+    (event_id,owner,repo,pr_number,head_sha,login,mode,status,reason,pr_state)
+    VALUES($1,'example','project',123,'','reviewer','live','failed','GitHub HTTP 404','')`,
+    [event.id]);
+  await processPr(f.pool,f.config,g.github,event.id,true);
+
+  const rows=(await f.pool.query("SELECT * FROM pr_actions")).rows;
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].id,verified.id);
+  assert.equal(rows[0].status,"skipped");
+  assert.equal(rows[0].reason,"merged");
+  assert.equal(rows[0].head_sha,"sha1");
+  assert.equal(g.writes(),0);
+ }finally{await f.close();}
+});
 test("API auth, pause, exclusions, request retry and report enqueue persist correctly",opts,async()=>{
  const f=await fixture();const g=fakeGitHub();const app=buildApp(f.pool,()=>f.config);
  const headers={authorization:`Bearer ${f.config.runtime.webToken}`};

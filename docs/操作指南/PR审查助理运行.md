@@ -76,7 +76,7 @@ docker compose -f deploy/docker-compose.yml exec postgres pg_isready -U hou_ge -
 在编辑器打开 `config/integrations.local.json`，按顺序填写：
 
 1. 飞书 `appId`、`appSecret`、至少一个真实群 ID 到 `chatIds`。默认免入群方案为 `identity="user"`、`messageSource.mode="search"`，需在同一操作系统账号下为同一应用执行 `lark-cli auth login --scope "search:message"`。bot/events 方案则需机器人入群、群消息权限及订阅 `im.message.receive_v1`。详情见[飞书接入](../技术方案/接入配置.md#2-飞书字段)。
-2. 按[GitHub token 创建步骤](../技术方案/接入配置.md#31-创建并填写-githubauthtoken)填写 `github.auth.token`，首次将 `github.repositories` 限定为允许测试的仓库。
+2. 按[GitHub Token 创建与更换](./GitHub%20Token%20创建与更换.md)填写 `github.auth.token`，首次将 `github.repositories` 限定为允许测试的仓库。
 3. 核对第 2 节准备的数据库地址，保存 `runtime.webToken` 用于网页登录。本机 `runtime.host` 使用 `127.0.0.1`，API 端口默认 18317。
 4. 首次保持 `model.enabled=false`、`feishu.notifications.chatId=""`。模型和通知后续按需开启。
 

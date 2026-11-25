@@ -136,6 +136,32 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
       reason = redact(initial,error);
     } finally {
       try {
+        if (sha) {
+          // A transient read failure persists an unknown-head row. Reuse it on retry
+          // instead of leaving a permanent failed row beside the successful result.
+          const adopted = await client.query(`UPDATE pr_actions SET head_sha=$6,updated_at=now()
+            WHERE event_id=$1 AND owner=$2 AND repo=$3 AND pr_number=$4
+            AND lower(login)=lower($5) AND mode=$7 AND head_sha='' AND status='failed'
+            AND NOT EXISTS(SELECT 1 FROM pr_actions existing
+              WHERE existing.event_id=$1 AND existing.owner=$2 AND existing.repo=$3
+              AND existing.pr_number=$4 AND existing.head_sha=$6
+              AND lower(existing.login)=lower($5) AND existing.mode=$7)
+            RETURNING id`,
+            [eventId,ref.owner,ref.repo,ref.number,github.login,sha,mode]);
+          if (!adopted.rowCount) {
+            // A successful row for this version already exists. Remove only the
+            // stale unknown-head failure artifact; the verified row remains intact.
+            await client.query(`DELETE FROM pr_actions stale
+              WHERE stale.event_id=$1 AND stale.owner=$2 AND stale.repo=$3
+              AND stale.pr_number=$4 AND lower(stale.login)=lower($5)
+              AND stale.mode=$7 AND stale.head_sha='' AND stale.status='failed'
+              AND EXISTS(SELECT 1 FROM pr_actions existing
+                WHERE existing.event_id=$1 AND existing.owner=$2 AND existing.repo=$3
+                AND existing.pr_number=$4 AND existing.head_sha=$6
+                AND lower(existing.login)=lower($5) AND existing.mode=$7)`,
+              [eventId,ref.owner,ref.repo,ref.number,github.login,sha,mode]);
+          }
+        }
         const saved = await client.query(`INSERT INTO pr_actions
           (event_id,owner,repo,pr_number,head_sha,login,mode,status,review_id,reason,pr_state,title,author_id,author_login,author_avatar_url)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)

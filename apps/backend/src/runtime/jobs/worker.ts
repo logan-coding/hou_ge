@@ -21,15 +21,32 @@ export async function startWorker(initial: Config, pool: Pool,
   const boss = new PgBoss(initial.runtime.databaseUrl);
   const controller = new AbortController();
   const tasks: Promise<unknown>[] = [];
-  const runtime: {pid:number;startedAt:string;ready:boolean;sendFeishu:boolean;login:string;mode:string;heartbeat?:string;lastError?:string;feishu:PollHealth} = {
+  const runtime: {pid:number;startedAt:string;ready:boolean;sendFeishu:boolean;login:string;mode:string;
+    heartbeat?:string;lastError?:string;lastErrorAt?:string;lastErrorResolvedAt?:string;
+    activeErrors:Record<string,{message:string;at:string}>;feishu:PollHealth} = {
     pid:process.pid,startedAt:new Date().toISOString(),ready:false,sendFeishu:process.env.SEND_FEISHU === "1",
-    login:"",mode:"dry-run",feishu:{status:"starting",consecutiveFailures:0}
+    login:"",mode:"dry-run",activeErrors:{},feishu:{status:"starting",consecutiveFailures:0}
   };
-  async function saveRuntime(error?: unknown) {
-    runtime.heartbeat = new Date().toISOString();
-    if (error) runtime.lastError = redact(initial,error);
+  async function saveRuntime(error?: unknown, scope = "runtime") {
+    const now = new Date().toISOString();
+    runtime.heartbeat = now;
+    if (error) {
+      const message = redact(initial,error);
+      runtime.lastError = message;
+      runtime.lastErrorAt = now;
+      runtime.activeErrors = {...runtime.activeErrors,[scope]:{message,at:now}};
+      delete runtime.lastErrorResolvedAt;
+    }
     await pool.query(`INSERT INTO runtime_status(id,data) VALUES(true,$1)
       ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated_at=now()`,[JSON.stringify(runtime)]);
+  }
+  async function clearRuntimeError(scope: string) {
+    if (!runtime.activeErrors[scope]) return;
+    const activeErrors = {...runtime.activeErrors};
+    delete activeErrors[scope];
+    runtime.activeErrors = activeErrors;
+    runtime.lastErrorResolvedAt = new Date().toISOString();
+    await saveRuntime();
   }
   try {
     const previous=(await pool.query("SELECT data FROM runtime_status WHERE id=true")).rows[0]?.data;
@@ -59,20 +76,35 @@ export async function startWorker(initial: Config, pool: Pool,
           runtime.login = currentGitHub.login;
           await saveRuntime();
           await processPr(pool,config,currentGitHub,job.data.eventId,live,latestConfig);
+          await clearRuntimeError("pr");
         } catch (error) {
           console.error(`[PR] ${new Date().toISOString()} 任务失败 event=${job.data.eventId} error=${redact(initial,error)}`);
-          await saveRuntime(error).catch(() => {});
+          await saveRuntime(error,"pr").catch(() => {});
           throw error;
         }
       }
     });
     await boss.work<{kind:Period;previous:boolean}>("report.generate",async jobs => {
-      for (const job of jobs) await generateReport(pool,latestConfig(),job.data.kind,job.data.previous);
+      try {
+        for (const job of jobs) await generateReport(pool,latestConfig(),job.data.kind,job.data.previous);
+        await clearRuntimeError("report");
+      } catch (error) {
+        await saveRuntime(error,"report").catch(() => {});
+        throw error;
+      }
     });
     for (const [kind,cron] of [["daily","0 8 * * *"],["weekly","0 8 * * 1"],["monthly","0 8 1 * *"]]) {
       await boss.schedule("report.generate",cron,{kind,previous:true},{tz:"Asia/Shanghai",key:kind});
     }
-    await boss.work("notify.deliver",async () => {await deliverNotifications(pool,latestConfig());});
+    await boss.work("notify.deliver",async () => {
+      try {
+        await deliverNotifications(pool,latestConfig());
+        await clearRuntimeError("notification");
+      } catch (error) {
+        await saveRuntime(error,"notification").catch(() => {});
+        throw error;
+      }
+    });
     await boss.schedule("notify.deliver","*/1 * * * *",{},{tz:"Asia/Shanghai"});
     // Establish the history boundary before accepting live events.
     for (const chatId of initial.feishu.chatIds) {
@@ -110,13 +142,16 @@ export async function startWorker(initial: Config, pool: Pool,
         (hasPrLinks ? "重复消息，无需重复处理" : "无有效PR链接或重复失效修订，不保存聊天正文");
       monitor(`${inserted ? "消息已入库并排队" : "消息跳过"} ${source} event=${event.id} reason=${reason}`);
     };
-    function loop(seconds: number, task: () => Promise<void>, polling=false) {
+    function loop(seconds: number, task: () => Promise<void>, polling=false, scope?: string) {
       tasks.push((async () => {
         while (!controller.signal.aborted) {
-          try { await task(); } catch (error) {
+          try {
+            await task();
+            if (scope) await clearRuntimeError(scope);
+          } catch (error) {
             console.error(redact(initial,error));
             if(polling) runtime.feishu=pollFailed(runtime.feishu,redact(initial,error));
-            await saveRuntime(polling ? undefined : error).catch(() => {});
+            await saveRuntime(polling ? undefined : error,polling ? undefined : scope).catch(() => {});
           }
           if (controller.signal.aborted) break;
           await new Promise<void>(resolve => {
@@ -141,7 +176,7 @@ export async function startWorker(initial: Config, pool: Pool,
         await c.query("COMMIT");
       } catch (error) { await c.query("ROLLBACK"); throw error; }
       finally { c.release(); }
-    });
+    },false,"outbox");
     loop(initial.feishu.messageSource.pollIntervalSeconds,async () => {
       const config = latestConfig();
       const failures:string[]=[];
@@ -179,12 +214,13 @@ export async function startWorker(initial: Config, pool: Pool,
         await currentGitHub.initialize();
         for (const action of unresolved) {
           try { await resolveAction(pool,currentGitHub,Number(action.id)); }
-          catch (error) { await saveRuntime(error); }
+          catch (error) { await saveRuntime(error,"sync"); }
         }
       }
       const {rows} = await pool.query(`SELECT owner,repo,pr_number AS number FROM pr_actions
         WHERE pr_state NOT IN ('closed','merged') GROUP BY owner,repo,pr_number
         ORDER BY min(synced_at) NULLS FIRST LIMIT 100`);
+      const failures:string[]=[];
       for (const ref of rows) {
         try {
           const pr = await currentGitHub.pull(ref);
@@ -194,22 +230,28 @@ export async function startWorker(initial: Config, pool: Pool,
             author_avatar_url=COALESCE($8,author_avatar_url)
             WHERE owner=$1 AND repo=$2 AND pr_number=$3`,
             [ref.owner,ref.repo,ref.number,pr.merged ? "merged" : pr.state,pr.title,author?.id??null,author?.login??null,author?.avatar??null]);
-        } catch (error) { console.error(redact(config,error)); }
+        } catch (error) {
+          console.error(redact(config,error));
+          failures.push(`PR ${ref.owner}/${ref.repo}#${ref.number}: ${redact(config,error)}`);
+        }
       }
-    });
+      if (failures.length) throw new Error(`GitHub 状态同步失败 ${failures.length} 项：\n${failures.join("\n")}`);
+      await clearRuntimeError("sync");
+    },false,"sync");
     if (initial.feishu.messageSource.mode === "events") {
       tasks.push((async () => {
         while (!controller.signal.aborted) {
           try { await listen(latestConfig(),receive,controller.signal); }
           catch (error) {
             console.error(redact(initial,error));
-            await saveRuntime(error).catch(() => {});
+            await saveRuntime(error,"events").catch(() => {});
             if (!controller.signal.aborted) await new Promise(r => setTimeout(r,3000));
           }
         }
       })());
     }
     runtime.ready = true;
+    if (runtime.lastError) runtime.lastErrorResolvedAt = new Date().toISOString();
     await saveRuntime();
     return async () => {
       monitor("监测正在停止");
