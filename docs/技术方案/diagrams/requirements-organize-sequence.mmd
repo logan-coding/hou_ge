@@ -1,0 +1,30 @@
+sequenceDiagram
+    participant web as Web
+    participant api as API
+    participant database as PostgreSQL
+    participant worker as 需求 worker
+    participant queue as pg-boss
+    participant model as 模型
+
+    web->>api: 提交人工材料、目标范围与请求键
+    api->>database: 事务保存原文、运行记录和 outbox
+    database-->>api: 提交成功
+    api-->>web: 202，材料与运行标识
+    worker->>database: 按任务白名单读取待发布记录
+    worker->>queue: 发布 requirement.organize
+    queue-->>worker: 领取 run ID
+    worker->>database: 领取尝试令牌，读取目标版本与人工保护
+    worker->>model: 发送有限上下文，不提供业务写工具
+    model-->>worker: 结构化内容、依据、候选与疑问
+    worker->>worker: 校验 schema、来源与字段白名单
+
+    alt 输出无效或调用失败
+        worker->>database: 保存可重试错误，不修改需求
+    else 输出有效
+        worker->>database: 短事务复核尝试令牌、版本和字段保护
+        worker->>database: 原子保存建档或内容更新、关联及建议
+        worker->>database: 同事务保存历史与需求分析 outbox
+    end
+    web->>api: 查询处理结果
+    api->>database: 读取新建、更新、待确认项或错误
+    api-->>web: 展示结果，不改人工状态和进度

@@ -1,0 +1,40 @@
+%%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
+flowchart TB
+    web["Web<br/>app：公共外壳<br/>features：PR 与需求<br/>shared：通用 UI 与 HTTP"]
+    bootstrap["entrypoints + bootstrap<br/>装配 API 与各自 worker"]
+    api["API 进程<br/>公共 HTTP 基础与业务路由"]
+
+    subgraph modules["业务模块：modules"]
+        pr["pr-approval<br/>路由、规则与后台任务<br/>业务 SQL 与平台适配<br/>报告、通知与数据清理"]
+        requirements["requirements<br/>人工编辑、采纳与完成<br/>AI：整理、分析与受限应用<br/>字段保护、版本与幂等"]
+    end
+
+    subgraph infrastructure["公共机制：infrastructure"]
+        base["config / http / runtime<br/>配置、认证、租约与启停<br/>database：连接与事务"]
+        queue["queue：发布、消费与重试<br/>业务模块声明任务白名单"]
+        modelAdapter["model<br/>PI 与模型供应商适配"]
+    end
+
+    postgres[("同一 PostgreSQL 实例<br/>PR 专属表、需求专属表<br/>outbox 与 pg-boss 任务表")]
+
+    subgraph outside["外部依赖：按能力启用"]
+        platforms["飞书与 GitHub：仅 PR"]
+        provider["模型供应商"]
+    end
+
+    web -->|"已认证请求"| api
+    bootstrap -.->|"装配 HTTP"| api
+    bootstrap -.->|"装配 PR worker"| pr
+    bootstrap -.->|"装配需求 worker"| requirements
+    api -->|"PR 查询与控制"| pr
+    api -->|"需求人工入口"| requirements
+    pr -->|"使用公共机制"| base
+    requirements -->|"使用公共机制"| base
+    pr -->|"PR 任务"| queue
+    requirements -->|"有限整理与分析任务"| queue
+    pr -->|"仅报告文字"| modelAdapter
+    requirements -->|"结构化整理与分析"| modelAdapter
+    base -->|"按模块访问业务表"| postgres
+    queue -->|"队列与业务表同库"| postgres
+    pr -.->|"平台读写"| platforms
+    modelAdapter -.->|"有限模型调用"| provider

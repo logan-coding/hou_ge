@@ -168,6 +168,7 @@ export async function startWorker(initial: Config, pool: Pool,
       try {
         await c.query("BEGIN");
         const { rows } = await c.query(`SELECT * FROM outbox WHERE sent_at IS NULL
+          AND job_name = ANY(ARRAY['pr.process','report.generate','notify.deliver'])
           ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 20`);
         for (const row of rows) {
           await boss.send(row.job_name,row.payload);

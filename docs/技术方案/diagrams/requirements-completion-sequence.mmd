@@ -1,0 +1,28 @@
+sequenceDiagram
+    participant web as Web 人工按钮
+    participant api as 认证 API
+    participant service as 需求命令服务
+    participant database as PostgreSQL
+
+    web->>api: 点击完成，携带请求键与 expectedVersion
+    api->>api: 确定人工身份与 owner，校验请求字段
+    api->>service: 执行人工完成命令
+    service->>database: 开始事务，查询同请求键的执行结果
+
+    alt 同一请求已执行
+        database-->>service: 已保存的原结果
+        service->>database: 结束事务，不再次修改
+        service-->>api: 返回原结果
+    else 新请求
+        service->>database: 按 owner、基础版本与未完成状态条件更新
+        alt 版本冲突或状态不允许
+            database-->>service: 无匹配记录
+            service->>database: 回滚
+            service-->>api: 409，要求刷新
+        else 更新成功
+            service->>database: 保存完成元数据、人工事件与请求结果
+            service->>database: 提交同一事务
+            service-->>api: 返回已完成与新版本
+        end
+    end
+    api-->>web: 展示执行结果

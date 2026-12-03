@@ -2,7 +2,7 @@
 
 - 适用字段：`config/integrations.local.json` 中的 `github.auth.token`
 - 更新日期：2026-11-24
-- 适用场景：PR 审查助理查询 PR、读取 review 并提交 Approve
+- 适用场景：PR 助理查询 PR、读取 review 并提交 Approve
 - 安全边界：令牌等同于创建它的 GitHub 账号在授权范围内的操作权限，只保存在本机配置中
 
 本文按 GitHub 当前网页入口编写，页面标签可能为英文。不同组织的令牌策略、审批和权限可能不同，以组织管理员设置为准。

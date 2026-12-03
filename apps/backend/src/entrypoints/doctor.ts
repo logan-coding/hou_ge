@@ -1,4 +1,4 @@
-import { loadConfig, redact } from "../config/load.js";
+import { loadConfig, redact, featuresFor, requirePrConfig } from "../config/load.js";
 import { createPool } from "../db/client.js";
 import { pullChat } from "../integrations/feishu/cli.js";
 import { GitHub } from "../integrations/github/client.js";
@@ -7,15 +7,20 @@ const pool = createPool(config);
 try {
   await pool.query("SELECT 1");
   console.log("Database OK");
-  const github = new GitHub(config);
+  if (!featuresFor(config).prApproval) {
+    console.log("PR approval disabled; database check passed.");
+  } else {
+  const pr = requirePrConfig(config);
+  const github = new GitHub(pr);
   await github.initialize();
   console.log(`GitHub identity: ${github.login}`);
-  for (const chatId of config.feishu.chatIds) {
-    const messages = await pullChat(config,chatId,new Date(Date.now()-24*60*60*1000),new Date());
-    console.log(`Feishu readable: ${chatId}; identity=${config.feishu.identity}; source=${config.feishu.messageSource.mode}; messages=${messages.length}`);
+  for (const chatId of pr.feishu.chatIds) {
+    const messages = await pullChat(pr,chatId,new Date(Date.now()-24*60*60*1000),new Date());
+    console.log(`Feishu readable: ${chatId}; identity=${pr.feishu.identity}; source=${pr.feishu.messageSource.mode}; messages=${messages.length}`);
   }
-  console.log(`Repository mode: ${config.github.repositories.length ? "configured list" : "ANY"}`);
+  console.log(`Repository mode: ${pr.github.repositories.length ? "configured list" : "ANY"}`);
   console.log("Read-only checks passed. No PR was approved.");
+  }
 } catch (error) {
   console.error(redact(config,error));
   process.exitCode = 1;

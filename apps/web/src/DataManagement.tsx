@@ -51,6 +51,7 @@ export function DataManagement({api,workerRunning,onDeleted}:Props) {
   return <section className="data-management" aria-label="手动数据删除">
     <article>
       <h3>手动删除历史数据</h3>
+      <p>本页处理已结束的 PR 历史、周期报告、已发送通知正文和已投递任务记录；不会删除需求助理的需求、材料、历史或分析。</p>
       <p>业务历史仅在这里手动删除，不按日期自动清理。先选择范围、预览数量，再确认删除。</p>
       <div className="data-date">
         <label htmlFor="delete-before">删除此日期之前的数据（上海时间零点，不含当天）</label>

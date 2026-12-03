@@ -1,6 +1,6 @@
 services:
   api:
-    profiles: ["app"]
+    profiles: ["app", "requirements"]
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -8,6 +8,18 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:18317:18317"
+    volumes:
+      - ../config/integrations.local.json:/app/config/integrations.local.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+  requirements-worker:
+    profiles: ["requirements"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: ["npm", "run", "start:requirements-worker"]
+    restart: unless-stopped
     volumes:
       - ../config/integrations.local.json:/app/config/integrations.local.json:ro
     depends_on:

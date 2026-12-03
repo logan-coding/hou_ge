@@ -16,8 +16,9 @@ export async function processPr(pool: Pool, initial: Config, github: GitHubPort,
   }
   const log = (message: string) => console.log(`[PR] ${new Date().toISOString()} message=${event.messageId} event=${eventId} ${message}`);
   if (!latestConfig().feishu.chatIds.includes(event.chatId)) {
-    log("请求跳过 reason=不在关注群范围");
-    return;
+    // Historical replays still need a result; per-target checks below prevent
+    // any GitHub access or approval while the source remains out of scope.
+    log("来源群不在关注范围，将识别PR并记录跳过结果");
   }
   const links = extractRefs(event.content);
   log(`开始识别 prLinks=${links.length} targets=${JSON.stringify(links)} trigger=pr-link mode=${live ? "live" : "dry-run"}`);

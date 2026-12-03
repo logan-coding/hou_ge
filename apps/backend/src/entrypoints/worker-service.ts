@@ -4,7 +4,7 @@ import { access, chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/p
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { loadConfig, redact, root, type Config } from "../config/load.js";
+import { loadConfig, requirePrConfig, redact, root, type Config } from "../config/load.js";
 import { createPool } from "../db/client.js";
 import { WORKER_LEASE } from "../runtime/jobs/worker-lease.js";
 import { launchEnvironment, renderLaunchAgent, selectMode, servicePaths, serviceSettingsSchema, type ServiceSettings } from "../runtime/worker-service-config.js";
@@ -38,7 +38,7 @@ async function loaded():Promise<ServiceProcess|null> {
     lastExit:output.match(/^\s*last exit code = (.+)$/m)?.[1]};
 }
 async function database():Promise<WorkerSnapshot> {
-  config=loadConfig();
+  config=requirePrConfig(loadConfig());
   const pool=createPool(config);
   try {
     const locks=await pool.query(`SELECT a.pid AS "dbPid",a.application_name AS "applicationName"
@@ -78,7 +78,7 @@ async function install(dryRun:boolean) {
   const saved=await loadSettings();
   const configPath=resolve(root,process.env.HOU_GE_CONFIG ?? saved?.configPath ?? "config/integrations.local.json");
   process.env.HOU_GE_CONFIG=configPath;
-  config=loadConfig();
+  config=requirePrConfig(loadConfig());
   const nodePath=process.execPath;
   const version=(await run(nodePath,["--version"])).stdout.trim();
   if(!version.startsWith("v24."))throw new Error("Install using Node.js 24. Run nvm use first.");

@@ -3,6 +3,23 @@ import { DateTime } from "luxon";
 import type { Period } from "@hou-ge/contracts";
 import type { Config } from "../../config/load.js";
 import { runAgent } from "../../runtime/pi/agent.js";
+/** Repair only a known new-format intent, and never blindly resend when its
+ * delivery record has disappeared. Legacy NULL intents cannot be inferred. */
+async function reconcileReportIntent(pool:Pool,report:any) {
+  const intent=report.notification_intent as {enabled?:boolean;target?:string}|null;
+  if(!intent?.enabled || !intent.target)return report;
+  const c=await pool.connect();
+  try {
+    await c.query("BEGIN");
+    const locked=await c.query("SELECT id FROM reports WHERE id=$1 FOR UPDATE",[report.id]);
+    if(!locked.rowCount)throw new Error("Report no longer exists");
+    await c.query(`INSERT INTO notifications(key,text,target_chat_id,status,error)
+      SELECT $1,'',$2,'manual_review','Notification record missing; verify original delivery manually'
+      WHERE NOT EXISTS(SELECT 1 FROM notifications WHERE key=$1)
+      ON CONFLICT(key) DO NOTHING`,[`report:${report.id}`,intent.target]);
+    await c.query("COMMIT");return report;
+  } catch(error){await c.query("ROLLBACK");throw error;}finally{c.release();}
+}
 export function periodRange(kind: Period,now = DateTime.now().setZone("Asia/Shanghai"), previous = false) {
   const unit = kind === "daily" ? "day" : kind === "weekly" ? "week" : "month";
   const start = (previous ? now.minus({[unit+"s"]:1}) : now).startOf(unit);
@@ -23,7 +40,7 @@ export async function generateReport(pool: Pool,config: Config,kind: Period,prev
     // otherwise omit actions committed immediately before report generation.
     end = previous ? range.end : cutoff;
     const existing = await client.query("SELECT * FROM reports WHERE kind=$1 AND start_at=$2 AND end_at=$3",[kind,start,end]);
-    if (existing.rows[0]) { await client.query("COMMIT"); return existing.rows[0]; }
+    if (existing.rows[0]) { await client.query("COMMIT"); return reconcileReportIntent(pool,existing.rows[0]); }
     const requests = (await client.query(`SELECT r.*,m.message_id,m.chat_id FROM pr_requests r
       JOIN source_messages m ON m.id=r.event_id
       WHERE m.received_at >= $1 AND m.received_at < $2`,[start,end])).rows;
@@ -75,13 +92,26 @@ export async function generateReport(pool: Pool,config: Config,kind: Period,prev
     `失败：${facts.failed}；结果待核对：${facts.uncertain}。\n\n`+
     `Approve 不代表代码审查、合并或交付。PR 状态与待处理清单是生成时快照。\n\n${facts.coverage}\n\n${narrative}\n\n`+
     `可核对事实：\n\n\`\`\`json\n${JSON.stringify(facts,null,2)}\n\`\`\`\n`;
-  const report = (await pool.query(`INSERT INTO reports(kind,start_at,end_at,facts,content)
-    VALUES($1,$2,$3,$4,$5) ON CONFLICT(kind,start_at,end_at) DO UPDATE SET content=reports.content RETURNING *`,
-    [kind,start,end,JSON.stringify(facts),content])).rows[0];
-  if (config.feishu.notifications.chatId) {
-    const key = `report:${report.id}`;
-    await pool.query("INSERT INTO notifications(key,text) VALUES($1,$2) ON CONFLICT DO NOTHING",
-      [key,`[hou_ge:${key}]\n${kind} PR 报告：请求 ${facts.requestMessages}，唯一 PR ${facts.uniquePrs}，Approve ${facts.approvedActions}，异常 ${facts.failed+facts.uncertain}。详情见 Web。`]);
-  }
-  return report;
+  const writer=await pool.connect();
+  try {
+    await writer.query("BEGIN");
+    const inserted=(await writer.query(`INSERT INTO reports(kind,start_at,end_at,facts,content)
+      VALUES($1,$2,$3,$4,$5) ON CONFLICT(kind,start_at,end_at) DO NOTHING RETURNING *`,
+      [kind,start,end,JSON.stringify(facts),content])).rows[0];
+    let report=inserted??(await writer.query("SELECT * FROM reports WHERE kind=$1 AND start_at=$2 AND end_at=$3",[kind,start,end])).rows[0];
+    // Do not infer a missing historical intent from today's configuration: its
+    // original target or delivery status is unknown.
+    if (inserted && config.feishu.notifications.chatId) {
+      const key = `report:${report.id}`;
+      const text=`[hou_ge:${key}]\n${kind} PR 报告：请求 ${facts.requestMessages}，唯一 PR ${facts.uniquePrs}，Approve ${facts.approvedActions}，异常 ${facts.failed+facts.uncertain}。详情见 Web。`;
+      report=(await writer.query("UPDATE reports SET notification_intent=$2 WHERE id=$1 RETURNING *",
+        [report.id,JSON.stringify({enabled:true,target:config.feishu.notifications.chatId})])).rows[0];
+      await writer.query("INSERT INTO notifications(key,text,target_chat_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+        [key,text,config.feishu.notifications.chatId]);
+    } else if(inserted) {
+      report=(await writer.query(`UPDATE reports SET notification_intent='{"enabled":false}'::jsonb WHERE id=$1 RETURNING *`,[report.id])).rows[0];
+    }
+    await writer.query("COMMIT");
+    return inserted?report:reconcileReportIntent(pool,report);
+  } catch(error){await writer.query("ROLLBACK");throw error;}finally{writer.release();}
 }

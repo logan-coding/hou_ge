@@ -68,9 +68,11 @@ async function selectData(client: PoolClient, scope: Scope) {
   const sourceIds=selection.bundles.flatMap(bundle=>bundle.ids);
   // Source dispatch receipts are deleted with their source to leave no dangling work.
   selection.outbox=(await client.query(`SELECT id::text FROM outbox WHERE sent_at IS NOT NULL
+    AND job_name = ANY(ARRAY['pr.process','report.generate','notify.deliver'])
     AND ((payload->>'eventId'=ANY($1::text[]))
       OR ($2::boolean AND sent_at < $3 AND id IN (
-        SELECT id FROM outbox WHERE sent_at < $3 ORDER BY id LIMIT $4)))
+        SELECT id FROM outbox WHERE sent_at < $3
+          AND job_name = ANY(ARRAY['pr.process','report.generate','notify.deliver']) ORDER BY id LIMIT $4)))
     ORDER BY id`,[sourceIds,scope.kinds.includes("outbox"),scope.before,batchLimit])).rows.map(row=>row.id);
   const counts = {
     sources:sourceIds.length,

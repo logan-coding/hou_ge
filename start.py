@@ -2,6 +2,7 @@
 """Run the local API and Vite dev server together."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from typing import Optional
 
 
 ROOT = Path(__file__).resolve().parent
@@ -40,6 +42,25 @@ def npm_environment() -> dict[str, str]:
         if result.returncode == 0 and result.stdout.strip().startswith(f"v{major}."):
             return env
     raise RuntimeError(f"需要 Node.js {major} 和 npm，请先执行 nvm install {major} && nvm use {major}。")
+
+
+def apply_local_development_options(env: dict[str, str], path: Optional[Path] = None) -> None:
+    # An explicit configuration or feature setting always wins over the
+    # preference for the default local development configuration.
+    if "HOU_GE_CONFIG" in env or "HOU_GE_ENABLE_REQUIREMENTS" in env:
+        return
+    path = path or ROOT / "config" / "start.local.json"
+    try:
+        options = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("无法读取本地启动配置，请检查 config/start.local.json。") from error
+    if (not isinstance(options, dict) or set(options) != {"enableLegacyRequirements"}
+            or not isinstance(options["enableLegacyRequirements"], bool)):
+        raise RuntimeError("本地启动配置只接受布尔值 enableLegacyRequirements。")
+    if options["enableLegacyRequirements"]:
+        env["HOU_GE_ENABLE_REQUIREMENTS"] = "1"
 
 
 def configured_api_port(env: dict[str, str]) -> int:
@@ -183,6 +204,7 @@ def main() -> int:
     processes = []
     try:
         env = npm_environment()
+        apply_local_development_options(env)
         previous = running_project_services(env)
         if stop_signal:
             return 128 + stop_signal

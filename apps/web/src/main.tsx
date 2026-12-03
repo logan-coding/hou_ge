@@ -1,14 +1,23 @@
-import React,{useCallback,useEffect,useState} from "react";
+import React,{useCallback,useEffect,useRef,useState} from "react";
 import {createRoot} from "react-dom/client";
 import "./style.css";
+import {assistantNames} from "./assistantNames.js";
+import {WorkspaceNavigation,type AssistantGroup,type WorkspaceTab} from "./WorkspaceNavigation.js";
+import {prHealth,workerHealth} from "./assistantHealth.js";
+import {RequirementsWorkspace,type RequirementsWorkspaceHandle} from "./features/requirements/RequirementsWorkspace.js";
+import {type RequirementMode,type RequirementSection} from "./features/requirements/RequirementsNavigation.js";
 import {DataManagement} from "./DataManagement.js";
 import {FeishuHealth} from "./FeishuHealth.js";
 import {Records} from "./Records.js";
 import {AuthorStats,type AuthorFilter} from "./AuthorStats.js";
 import {Reports,type Report} from "./Reports.js";
+import {NotificationReview} from "./NotificationReview.js";
 import {RuntimeSummary,SystemAlertModal,type WorkerRuntime} from "./RuntimeStatus.js";
 
 type Settings={
+  features:{prApproval:boolean;requirements:boolean};
+  requirementsWorker:boolean;
+  requirementsRuntime?:{ready:boolean;heartbeat?:string;activeErrors?:Record<string,string>};
   paused:boolean;
   worker:boolean;
   repositoryMode:string;
@@ -26,15 +35,25 @@ const labels:Record<string,string>={
   uncertain:"结果待核对",executing:"执行中","dry-run":"演练",identified:"明确请求",
   ambiguous:"待确认",ignored:"未触发",daily:"日报",weekly:"周报",monthly:"月报",
 };
-const titles:Record<string,string>={
-  actions:"PR 审查助理",statistics:"创建者统计",reports:"周期报告",
-  data:"数据管理",settings:"运行设置",
+const titles:Record<Exclude<WorkspaceTab,"requirements">,string>={
+  actions:"工作记录",statistics:"创建者统计",reports:"周期报告",
+  data:"数据清理",settings:"运行设置",
+};
+const requirementTitles:Record<RequirementMode,string>={
+  list:"需求清单",create:"人工新增",input:"录入材料",detail:"需求详情",
 };
 
 function App(){
   const [token,setToken]=useState(()=>sessionStorage.getItem("hou-ge-token")??"");
   const [entry,setEntry]=useState("");
-  const [tab,setTab]=useState("actions");
+  const [tab,setTab]=useState<WorkspaceTab>("actions");
+  const [requirementsMode,setRequirementsMode]=useState<RequirementMode>("list");
+  const requirementsRef=useRef<RequirementsWorkspaceHandle>(null);
+  const menuButtonRef=useRef<HTMLButtonElement>(null);
+  const closeButtonRef=useRef<HTMLButtonElement>(null);
+  const sidebarRef=useRef<HTMLElement>(null);
+  const [menuOpen,setMenuOpen]=useState(false);
+  const [expanded,setExpanded]=useState<Record<AssistantGroup,boolean>>({pr:true,requirements:true});
   const [authorFilter,setAuthorFilter]=useState<AuthorFilter>();
   const [reports,setReports]=useState<Report[]>([]);
   const [settings,setSettings]=useState<Settings>();
@@ -59,20 +78,57 @@ function App(){
   const refresh=useCallback(async()=>{
     if(!token)return;
     try{
-      const [r,s]=await Promise.all([api("reports"),api("settings")]);
-      setReports(r);
+      const s:Settings=await api("settings");
       setSettings(s);
+      if(!s.features.prApproval && s.features.requirements) setTab(current=>current==="actions"?"requirements":current);
+      if(s.features.prApproval && tab!=="requirements") {
+        const r=await api("reports");setReports(r);
+      } else if(!s.features.prApproval) setReports([]);
       setError("");
     }catch(e){
       setError((e as Error).message);
     }
-  },[api,token]);
+  },[api,token,tab]);
 
   useEffect(()=>{
     void refresh();
     const timer=setInterval(()=>void refresh(),10000);
     return()=>clearInterval(timer);
   },[refresh]);
+
+  const pageGroup=tab==="requirements"?assistantNames.requirements:tab==="data"?"系统":assistantNames.pr;
+  const pageTitle=tab==="requirements"?requirementTitles[requirementsMode]:titles[tab];
+  useEffect(()=>{
+    document.title=token?`${pageTitle} - 智能助理工作台`:"智能助理工作台";
+  },[token,pageTitle]);
+
+  function closeMenu(restoreFocus=true) {
+    setMenuOpen(false);
+    if(restoreFocus)requestAnimationFrame(()=>menuButtonRef.current?.focus());
+  }
+
+  useEffect(()=>{
+    if(!menuOpen)return;
+    closeButtonRef.current?.focus();
+    const onResize=()=>{
+      if(window.innerWidth>800){
+        setMenuOpen(false);
+        requestAnimationFrame(()=>sidebarRef.current?.querySelector<HTMLButtonElement>('[aria-current="page"]')?.focus());
+      }
+    };
+    const onKeyDown=(event:KeyboardEvent)=>{
+      if(event.key==="Escape"){event.preventDefault();closeMenu();return;}
+      if(event.key!=="Tab"||!sidebarRef.current)return;
+      const buttons=[...sidebarRef.current.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+      if(!buttons.length)return;
+      const first=buttons[0],last=buttons[buttons.length-1];
+      if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
+      else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+    };
+    window.addEventListener("keydown",onKeyDown);
+    window.addEventListener("resize",onResize);
+    return()=>{window.removeEventListener("keydown",onKeyDown);window.removeEventListener("resize",onResize);};
+  },[menuOpen]);
 
   async function act(path:string,body:unknown){
     setBusy(true);
@@ -91,10 +147,37 @@ function App(){
     }
   }
 
+  function navigateTab(next:Exclude<WorkspaceTab,"requirements">) {
+    if(tab!==next&&tab==="requirements"&&requirementsRef.current&&!requirementsRef.current.confirmLeave())return;
+    if(next==="actions")setAuthorFilter(undefined);
+    setNotice("");
+    setTab(next);
+    closeMenu();
+  }
+
+  function navigateRequirements(section:RequirementSection) {
+    if(tab==="requirements"&&requirementsRef.current) {
+      if(!requirementsRef.current.navigate(section))return;
+    } else {
+      setRequirementsMode(section);
+      setTab("requirements");
+    }
+    setNotice("");
+    closeMenu();
+  }
+
+  function logout() {
+    if(tab==="requirements"&&requirementsRef.current&&!requirementsRef.current.confirmLeave())return;
+    sessionStorage.removeItem("hou-ge-token");
+    setToken("");
+    setSettings(undefined);
+    closeMenu(false);
+  }
+
   if(!token)return <main className="login">
-    <div className="eyebrow">HOU GE / PR ASSISTANT</div>
-    <h1>PR 审查助理</h1>
-    <p>连接你的请求台账，查看自动 Approve 的处理进展。</p>
+    <div className="eyebrow">HOU GE / WORKSPACE</div>
+    <h1>智能助理工作台</h1>
+    <p>管理需求，或查看 {assistantNames.pr} 的工作记录。</p>
     <form onSubmit={e=>{
       e.preventDefault();
       sessionStorage.setItem("hou-ge-token",entry);
@@ -110,32 +193,35 @@ function App(){
 
   const feishuError=settings?.runtime?.feishu?.status==="error";
   return <div className="shell">
-    <aside>
-      <nav>
-        <div className="nav-heading">智能体</div>
-        <div className="agent-name"><span className={`dot ${settings?.worker?"online":""}`}/>PR 审查助理</div>
-        {[["actions","记录"],["statistics","统计"],["reports","周期报告"],["settings","运行设置"]].map(([key,title])=>
-          <button className={`${tab===key?"selected":""} nav-child`} key={key} onClick={()=>{
-            if(key==="actions")setAuthorFilter(undefined);
-            setTab(key);
-          }}>{title}</button>)}
-        <div className="nav-heading">系统</div>
-        <button className={tab==="data"?"selected":""} onClick={()=>setTab("data")}>数据管理</button>
-      </nav>
-      <button className="quiet" onClick={()=>{
-        sessionStorage.removeItem("hou-ge-token");
-        setToken("");
-        setSettings(undefined);
-      }}>退出</button>
+    <div className="mobile-nav-bar">
+      <button ref={menuButtonRef} type="button" className="mobile-menu-button" aria-controls="workspace-sidebar"
+        aria-expanded={menuOpen} onClick={()=>setMenuOpen(true)}><span aria-hidden="true">☰</span> 菜单</button>
+      <span className="mobile-page-title">{pageGroup} / {pageTitle}</span>
+    </div>
+    {menuOpen&&<button type="button" className="nav-backdrop" aria-label="关闭导航" onClick={()=>closeMenu()}/>}
+    <aside ref={sidebarRef} id="workspace-sidebar" aria-label="工作台导航" className={menuOpen?"is-open":""}>
+      <div className="sidebar-top">
+        <strong>工作台</strong>
+        <button ref={closeButtonRef} type="button" className="mobile-close-button" aria-label="关闭导航"
+          onClick={()=>closeMenu()}>×</button>
+      </div>
+      {settings&&<WorkspaceNavigation features={settings.features} prStatus={prHealth(settings.worker,settings.runtime,settings.paused,error)}
+        requirementsStatus={workerHealth(settings.requirementsWorker,settings.requirementsRuntime,error)} tab={tab} requirementMode={requirementsMode} expanded={expanded}
+        onToggle={group=>setExpanded(current=>({...current,[group]:!current[group]}))}
+        onNavigate={navigateTab} onRequirementNavigate={navigateRequirements}/>}
+      <button type="button" className="quiet" onClick={logout}>退出</button>
     </aside>
     <main>
-      <SystemAlertModal requestError={error} loaded={settings!==undefined}
-        worker={settings?.worker??false} runtime={settings?.runtime}/>
+      {tab!=="requirements"&&settings?.features.prApproval&&<SystemAlertModal requestError={error} loaded={settings!==undefined}
+        worker={settings?.worker??false} runtime={settings?.runtime}/>}
       <header>
-        <h1>{titles[tab]}</h1>
-        <RuntimeSummary worker={settings?.worker??false} paused={settings?.paused??false} runtime={settings?.runtime}/>
+        <div className="page-heading"><div className="page-parent">{pageGroup}</div><h1>{pageTitle}</h1></div>
+        {tab!=="requirements"&&settings?.features.prApproval&&<RuntimeSummary worker={settings?.worker??false} paused={settings?.paused??false} runtime={settings?.runtime}/>}
       </header>
-      {notice&&<div role="status" className="notice">{notice}</div>}
+      {error&&(!settings||tab==="requirements")&&<div role="alert" className="req-error">{error}</div>}
+      {notice&&tab!=="requirements"&&<div role="status" className="notice">{notice}</div>}
+      {tab==="requirements"&&settings&&<RequirementsWorkspace ref={requirementsRef} mode={requirementsMode} onModeChange={setRequirementsMode}
+        token={token} modelEnabled={settings.modelEnabled} worker={settings.requirementsWorker} runtime={settings.requirementsRuntime}/>}
       {tab==="settings"&&!feishuError&&<FeishuHealth health={settings?.runtime?.feishu}/>}
       {tab==="data"&&<DataManagement api={api} workerRunning={settings?.worker??true} onDeleted={refresh}/>}
       {tab==="actions"&&<Records key={authorFilter?`${authorFilter.author}:${authorFilter.from}:${authorFilter.to}`:"all"}
@@ -144,7 +230,7 @@ function App(){
         setAuthorFilter(filter);
         setTab("actions");
       }}/>}
-      {tab==="reports"&&<Reports reports={reports} busy={busy} act={act}/>}
+      {tab==="reports"&&<><Reports reports={reports} busy={busy} act={act}/><NotificationReview api={api}/></>}
       {tab==="settings"&&settings&&<>
         <article>
           <div className="row">

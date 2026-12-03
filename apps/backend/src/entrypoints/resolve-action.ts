@@ -1,10 +1,10 @@
-import {loadConfig,redact} from "../config/load.js";
+import {loadConfig,requirePrConfig,redact} from "../config/load.js";
 import {createPool} from "../db/client.js";
 import {GitHub} from "../integrations/github/client.js";
 import {resolveAction} from "../services/actions/resolve.js";
 const id=Number(process.argv[2]);
 if(!Number.isSafeInteger(id)||id<=0)throw new Error("Usage: npm run resolve-action -- ID [--confirmed-not-sent]");
-const config=loadConfig();
+const config=requirePrConfig(loadConfig());
 const pool=createPool(config);
 try {
   const github=new GitHub(config);

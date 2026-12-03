@@ -375,6 +375,36 @@ test("an edited or retracted source cannot execute its old queued request",opts,
   assert.equal((await f.pool.query("SELECT status FROM pr_requests WHERE event_id='edited'")).rows[0].status,"ignored");
  }finally{await f.close();}
 });
+test("replaying legacy ignored PR sources outside watched groups records skipped results",opts,async()=>{
+ const f=await fixture();const g=fakeGitHub();
+ try{
+  const events=[message("legacy-ignored-one"),message("legacy-ignored-two")];
+  for(const event of events){
+   await storeMessage(f.pool,f.config,event);
+   await f.pool.query("UPDATE source_messages SET content=$2 WHERE id=$1",
+    [event.id,"https://github.com/example/project/pull/123/changes"]);
+   await f.pool.query("INSERT INTO pr_requests(event_id,status,refs) VALUES($1,'ignored','[]')",
+    [event.id]);
+  }
+  const removed=structuredClone(f.config);removed.feishu.chatIds=["oc_other"];
+  g.github.pull=async()=>{assert.fail("Out-of-scope replay must not read GitHub");};
+  g.github.reviews=async()=>{assert.fail("Out-of-scope replay must not read reviews");};
+  for(const event of events)await processPr(f.pool,f.config,g.github,event.id,true,()=>removed);
+  const requests=(await f.pool.query("SELECT status,refs FROM pr_requests ORDER BY event_id")).rows;
+  assert.equal(requests.length,2);
+  for(const request of requests){
+   assert.equal(request.status,"identified");
+   assert.deepEqual(request.refs,[{owner:"example",repo:"project",number:123}]);
+  }
+  const actions=(await f.pool.query("SELECT status,reason FROM pr_actions ORDER BY id")).rows;
+  assert.deepEqual(actions,[
+   {status:"skipped",reason:"outside-groups"},{status:"skipped",reason:"outside-groups"}
+  ]);
+  for(const event of events)await processPr(f.pool,f.config,g.github,event.id,true,()=>removed);
+  assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM pr_actions")).rows[0].n,2);
+  assert.equal(g.writes(),0);
+ }finally{await f.close();}
+});
 test("dry-run never writes; removing a watched group and invalid reload fail closed",opts,async()=>{
  const f=await fixture();const g=fakeGitHub();
  try{
@@ -432,6 +462,62 @@ test("notification timeout persists target and checks it before any retry after 
   assert.equal((await f.pool.query("SELECT target_chat_id FROM notifications")).rows[0].target_chat_id,"oc_original");
   assert.equal(await readFile(log,"utf8"),"write");
  }finally{globalThis.fetch=originalFetch;if(prior===undefined)delete process.env.SEND_FEISHU;else process.env.SEND_FEISHU=prior;await rm(dir,{recursive:true,force:true});await f.close();}
+});
+test("unknown notifications do not starve new delivery and reconciliation errors back off",opts,async()=>{
+ const {deliverNotifications}=await import("../src/services/reminders/notify.js");
+ const f=await fixture();const prior=process.env.SEND_FEISHU;process.env.SEND_FEISHU="1";
+ try {
+  f.config.feishu.notifications.chatId="oc_original";
+  await f.pool.query(`INSERT INTO notifications(key,text,status,target_chat_id)
+   SELECT 'unknown:'||i,'unknown','uncertain','oc_original' FROM generate_series(1,20) i`);
+  await f.pool.query("INSERT INTO notifications(key,text) VALUES('new:1','new pending')");
+  let sends=0,checks=0;
+  const ports={send:async()=>{sends++;return {data:{message_id:"om_sent"}};},
+   pull:async()=>{checks++;if(checks===1)throw new Error("injected history error");return [];}};
+  await deliverNotifications(f.pool,f.config,ports);
+  assert.equal(sends,1);assert.equal(checks,20);
+  assert.equal((await f.pool.query("SELECT status FROM notifications WHERE key='new:1'")).rows[0].status,"sent");
+  assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM notifications WHERE status='uncertain' AND check_attempts=1 AND next_check_at>now()")).rows[0].n,20);
+  await deliverNotifications(f.pool,f.config,ports);assert.equal(sends,1);assert.equal(checks,20);
+  await f.pool.query("UPDATE notifications SET check_attempts=7,next_check_at=now()-interval '1 second' WHERE key='unknown:1'");
+  await deliverNotifications(f.pool,f.config,ports);
+  assert.equal((await f.pool.query("SELECT status FROM notifications WHERE key='unknown:1'")).rows[0].status,"manual_review");
+  const app=buildApp(f.pool,()=>f.config);
+  try {
+   const headers={authorization:`Bearer ${f.config.runtime.webToken}`};
+   const page=await app.inject({method:"GET",url:"/api/notification-review?limit=1",headers});
+   assert.equal(page.statusCode,200);assert.equal(page.json().items.length,1);assert.ok(page.json().nextBefore);
+   assert.equal((await app.inject({method:"GET",url:"/api/notification-review?before=bad",headers})).statusCode,400);
+  } finally {await app.close();}
+ } finally {if(prior===undefined)delete process.env.SEND_FEISHU;else process.env.SEND_FEISHU=prior;await f.close();}
+});
+test("report and notification intent commit atomically and preserve the original target",opts,async()=>{
+ const {generateReport}=await import("../src/services/reports/generate.js");
+ const f=await fixture();
+ try {
+  f.config.feishu.notifications.chatId="oc_original";
+  await f.pool.query(`CREATE FUNCTION fail_notice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$;
+   CREATE TRIGGER fail_notice BEFORE INSERT ON notifications FOR EACH ROW EXECUTE FUNCTION fail_notice()`);
+  await assert.rejects(generateReport(f.pool,f.config,"daily",true),/injected failure/);
+  assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM reports")).rows[0].n,0);
+  await f.pool.query("DROP TRIGGER fail_notice ON notifications");
+  const [first,second]=await Promise.all([generateReport(f.pool,f.config,"daily",true),generateReport(f.pool,f.config,"daily",true)]);
+  assert.equal(first.id,second.id);
+  assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM reports")).rows[0].n,1);
+  const notices=(await f.pool.query("SELECT * FROM notifications")).rows;assert.equal(notices.length,1);assert.equal(notices[0].target_chat_id,"oc_original");
+  assert.deepEqual((await f.pool.query("SELECT notification_intent FROM reports")).rows[0].notification_intent,{enabled:true,target:"oc_original"});
+  f.config.feishu.notifications.chatId="oc_new";
+  await generateReport(f.pool,f.config,"daily",true);
+  assert.equal((await f.pool.query("SELECT target_chat_id FROM notifications")).rows[0].target_chat_id,"oc_original");
+  await f.pool.query("DELETE FROM notifications");
+  await generateReport(f.pool,f.config,"daily",true);
+  const restored=(await f.pool.query("SELECT status,target_chat_id FROM notifications")).rows[0];
+  assert.equal(restored.status,"manual_review");assert.equal(restored.target_chat_id,"oc_original");
+  await f.pool.query("DELETE FROM notifications");
+  await f.pool.query("UPDATE reports SET notification_intent=NULL");
+  await generateReport(f.pool,f.config,"daily",true);
+  assert.equal((await f.pool.query("SELECT count(*)::int AS n FROM notifications")).rows[0].n,0);
+ } finally {await f.close();}
 });
 test("a head change before writing is rechecked and approval targets the settled current version",opts,async()=>{
  const f=await fixture();const g=fakeGitHub();const original=g.github.pull;let reads=0;

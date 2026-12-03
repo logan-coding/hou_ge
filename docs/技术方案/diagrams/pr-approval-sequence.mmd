@@ -1,0 +1,39 @@
+sequenceDiagram
+    participant feishu as 飞书与 CLI
+    participant worker as PR worker
+    participant database as PostgreSQL
+    participant queue as pg-boss
+    participant github as GitHub
+
+    worker->>feishu: 按关注群读取消息与精确元数据
+    feishu-->>worker: 消息及修订
+    worker->>database: 事务保存规范 PR 链接与 outbox
+    worker->>queue: 发布 pr.process
+    queue-->>worker: 领取来源标识
+    worker->>database: 提取目标、保存识别、取得目标与控制锁
+
+    alt 来源失效、暂停或范围不符
+        worker->>database: 保存 skipped，不请求批准
+    else 初步资格通过
+        worker->>github: 查询 PR、head 与有效 review
+        alt 已批准、不符合资格或演练
+            worker->>database: 保存 already-approved、skipped 或 dry-run
+        else LIVE 且需要批准
+            worker->>github: 再次查询当前 PR 与 head
+            worker->>database: 取得来源共享锁，复核修订与配置
+            alt 最终条件变化
+                worker->>database: 保存 skipped，必要时有限重查
+            else 最终条件有效
+                worker->>database: 先保存 executing 意图
+                worker->>github: APPROVE，绑定本次 head SHA
+                alt 收到有效结果
+                    github-->>worker: review ID、身份与 commit
+                    worker->>database: 保存 approved
+                else 写入结果未知
+                    worker->>github: 查询远端 review，不盲目重发
+                    worker->>database: 保存 approved 或 uncertain
+                end
+            end
+        end
+    end
+    worker->>database: finally 释放来源、控制与目标锁

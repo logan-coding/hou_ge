@@ -1,24 +1,29 @@
 import Fastify from "fastify";
+import {registerRequirementRoutes} from "../modules/requirements/index.js";
 import fastifyStatic from "@fastify/static";
 import { timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import type { Pool } from "pg";
-import { root, redact, type Config } from "../config/load.js";
+import { root, redact, featuresFor, requirePrConfig, type AppConfig } from "../config/load.js";
 import { GitHub } from "../integrations/github/client.js";
 import { changeControl } from "../services/actions/controls.js";
 import { resolveAction } from "../services/actions/resolve.js";
 import { previewDeletion,deleteData } from "../services/data/manage.js";
 import {authorStatistics,backfillAuthors} from "../services/reports/author-statistics.js";
-export function buildApp(pool: Pool, current: () => Config) {
+export function buildApp(pool: Pool, current: () => AppConfig) {
   const app = Fastify({logger:false,bodyLimit:32_768});
+  const prCurrent = () => requirePrConfig(current());
   app.addHook("onRequest",async (request,reply) => {
     const path = request.url.split("?")[0];
     if (!path.startsWith("/api/") || path === "/api/health") return;
     const given = Buffer.from(String(request.headers.authorization ?? ""));
     const expected = Buffer.from(`Bearer ${current().runtime.webToken}`);
     if (given.length !== expected.length || !timingSafeEqual(given,expected)) return reply.code(401).send({error:"unauthorized"});
+    const features=featuresFor(current());
+    if (path.startsWith("/api/requirement") && !features.requirements) return reply.code(404).send({error:"Requirements feature disabled"});
+    if (!features.prApproval && path !== "/api/settings" && path !== "/api/settings/reload" && !path.startsWith("/api/requirement")) return reply.code(404).send({error:"PR approval disabled"});
   });
   app.setErrorHandler((error,request,reply) => {
     const validation = error instanceof z.ZodError;
@@ -29,14 +34,22 @@ export function buildApp(pool: Pool, current: () => Config) {
   });
   app.get("/api/health",async () => {await pool.query("SELECT 1");return {ok:true};});
   app.get("/api/settings",async () => {
-    const config = current();
+    const base = current();
+    const features = featuresFor(base);
+    const requirementsRuntime=(await pool.query("SELECT data,updated_at FROM requirement_worker_status WHERE id=true")).rows[0];
+    const requirementsWorker=(await pool.query(`SELECT EXISTS(SELECT 1 FROM pg_locks
+      WHERE locktype='advisory' AND classid=0 AND objid=410163 AND objsubid=1 AND granted
+      AND database=(SELECT oid FROM pg_database WHERE datname=current_database())) AS running`)).rows[0].running;
+    if (!features.prApproval) return {features,modelEnabled:base.model?.enabled??false,requirementsWorker,requirementsRuntime:requirementsRuntime?.data,
+      paused:false,worker:false,chatIds:[],repositories:[],repositoryMode:"disabled",messageMode:"disabled",notificationChatId:"",exclusions:[]};
+    const config = prCurrent();
     const paused = (await pool.query("SELECT paused FROM assistant_controls WHERE id=true")).rows[0]?.paused ?? false;
     const exclusions = (await pool.query("SELECT * FROM excluded_prs ORDER BY created_at DESC")).rows;
     const worker = (await pool.query(`SELECT EXISTS(SELECT 1 FROM pg_locks
       WHERE locktype='advisory' AND classid=0 AND objid=410162 AND objsubid=1 AND granted
       AND database=(SELECT oid FROM pg_database WHERE datname=current_database())) AS running`)).rows[0].running;
     const runtime = (await pool.query("SELECT data FROM runtime_status WHERE id=true")).rows[0]?.data;
-    return {paused,exclusions,worker,chatIds:config.feishu.chatIds,repositories:config.github.repositories,
+    return {features,requirementsWorker,requirementsRuntime:requirementsRuntime?.data,paused,exclusions,worker,chatIds:config.feishu.chatIds,repositories:config.github.repositories,
       repositoryMode:config.github.repositories.length ? "configured" : "any",messageMode:config.feishu.messageSource.mode,
       modelEnabled:config.model?.enabled ?? false,notificationChatId:config.feishu.notifications.chatId,runtime,
       defaults:{draft:"skip",history:"since-first-start",reapprove:"new-request-only"}};
@@ -159,10 +172,19 @@ export function buildApp(pool: Pool, current: () => Config) {
       repo:z.string().regex(/^[a-z0-9_.-]+$/).max(100),
       number:z.number().int().positive().safe()
     }).nullable().optional()}).parse(request.body);
-    const config=current();
+    const config=prCurrent();
     return backfillAuthors(pool,config,new GitHub(config),cursor??undefined);
   });
   app.get("/api/notifications",async () => (await pool.query("SELECT * FROM notifications ORDER BY id DESC LIMIT 100")).rows);
+  app.get("/api/notification-review",async request=>{
+    const query=z.object({before:z.string().refine(v=>/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n)
+      .optional(),limit:z.coerce.number().int().min(1).max(100).default(25)}).strict().parse(request.query);
+    const rows=(await pool.query(`SELECT id::text,key,status,target_chat_id,error,check_attempts,next_check_at,created_at
+      FROM notifications WHERE status IN ('sending','uncertain','manual_review')
+        AND ($1::bigint IS NULL OR id<$1) ORDER BY id DESC LIMIT $2`,[query.before??null,query.limit+1])).rows;
+    const items=rows.slice(0,query.limit);
+    return {items,nextBefore:rows.length>query.limit?items.at(-1).id:null};
+  });
   app.get("/api/reports",async () => (await pool.query("SELECT * FROM reports ORDER BY created_at DESC LIMIT 50")).rows);
   app.post("/api/data/preview",async request => previewDeletion(pool,request.body,current().runtime.webToken));
   app.post("/api/data/delete",async request => deleteData(pool,request.body,current().runtime.webToken));
@@ -182,9 +204,10 @@ export function buildApp(pool: Pool, current: () => Config) {
   });
   app.post<{Params:{id:string}}>("/api/actions/:id/reconcile",async request => {
     const id=z.coerce.number().int().positive().parse(request.params.id);
-    const github=new GitHub(current());await github.initialize();
+    const github=new GitHub(prCurrent());await github.initialize();
     return {status:await resolveAction(pool,github,id)};
   });
+  registerRequirementRoutes(app,pool,current);
   const webRoot=resolve(root,"apps/web/dist");
   if (existsSync(webRoot)) {
     app.register(fastifyStatic,{root:webRoot,prefix:"/"});

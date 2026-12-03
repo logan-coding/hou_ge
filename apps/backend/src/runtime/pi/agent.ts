@@ -3,10 +3,14 @@ import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
 import { createModels, createProvider, type Model, type Api } from "@earendil-works/pi-ai";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import type { Config } from "../../config/load.js";
+import type { AppConfig } from "../../config/load.js";
 
-export async function runAgent(config: Config, prompt: string, input: string,
+export async function runAgent(config: AppConfig, prompt: string, input: string,
   tools: AgentTool[], maxTurns = 4): Promise<string> {
+  return (await runAgentDetailed(config,prompt,input,tools,maxTurns)).text;
+}
+export async function runAgentDetailed(config: AppConfig, prompt: string, input: string,
+  tools: AgentTool[], maxTurns = 4, maxOutputTokens?:number) {
   const settings = config.model;
   if (!settings?.enabled) throw new Error("Model is not enabled");
   const models = createModels();
@@ -35,7 +39,8 @@ export async function runAgent(config: Config, prompt: string, input: string,
   const agent = new Agent({
     initialState: {systemPrompt:prompt,model,tools},
     sessionId:randomUUID(),
-    streamFn:models.streamSimple.bind(models),
+    streamFn:(model,context,options)=>models.streamSimple(model,context,
+      maxOutputTokens?{...options,maxTokens:maxOutputTokens}:options),
     getApiKey:async () => settings.apiKey,
     toolExecution:"sequential",
     finishTurn:() => ++turns >= maxTurns ? {action:"end"} : undefined
@@ -45,10 +50,13 @@ export async function runAgent(config: Config, prompt: string, input: string,
     await agent.prompt(input);
     if (agent.state.errorMessage) throw new Error("PI model request failed");
     const last = [...agent.state.messages].reverse().find(m => m.role === "assistant");
-    if (!last || last.role !== "assistant") return "";
+    if (!last || last.role !== "assistant") throw new Error("PI returned an empty response");
     if (last.stopReason === "error" || last.stopReason === "aborted") {
       throw new Error(`PI stopped with ${last.stopReason}`);
     }
-    return last.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+    const text=last.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+    // Provider adapters may expose default zero counts when usage is unavailable. Never invent a cost.
+    const usage=last.usage && last.usage.totalTokens>0 ? {input:last.usage.input,output:last.usage.output,totalTokens:last.usage.totalTokens} : null;
+    return {text,stopReason:last.stopReason,usage};
   } finally { clearTimeout(timer); agent.abort(); }
 }

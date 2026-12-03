@@ -28,7 +28,8 @@
     "dev:web": "npm run dev -w @hou-ge/web",
     "build:web": "npm run build -w @hou-ge/web",
     "resolve-action": "npm run resolve-action -w @hou-ge/backend --",
-    "config:init": "npm run config:init -w @hou-ge/backend"
+    "config:init": "npm run config:init -w @hou-ge/backend",
+    "start:requirements-worker": "npm run start:requirements-worker -w @hou-ge/backend"
   },
   "devDependencies": {
     "typescript": "7.0.2",

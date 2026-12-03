@@ -1,9 +1,9 @@
-import { ConfigStore, redact } from "../config/load.js";
+import { ConfigStore, redact, requirePrConfig } from "../config/load.js";
 import { createPool } from "../db/client.js";
 import { startWorker } from "../runtime/jobs/worker.js";
 import { WorkerAlreadyRunningError } from "../runtime/jobs/worker-lease.js";
 const store = new ConfigStore();
-const config = store.current();
+const config = requirePrConfig(store.current());
 let stop: (() => Promise<void>) | undefined;
 let shutdownRequested = false;
 let stopping: Promise<void> | undefined;
@@ -25,7 +25,7 @@ try {
   stop = await startWorker(config,createPool(config),() => {
     const next = store.current();
     if (next.runtime.databaseUrl !== config.runtime.databaseUrl) throw new Error("Database changed; restart worker");
-    return next;
+    return requirePrConfig(next);
   });
   if (shutdownRequested) await shutdown();
 } catch (error) {

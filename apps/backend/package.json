@@ -18,7 +18,8 @@
     "report": "tsx src/entrypoints/report.ts",
     "test": "tsx --test --test-concurrency=1 tests/*.test.ts",
     "resolve-action": "tsx src/entrypoints/resolve-action.ts",
-    "config:init": "tsx src/entrypoints/init-config.ts"
+    "config:init": "tsx src/entrypoints/init-config.ts",
+    "start:requirements-worker": "tsx src/entrypoints/requirements-worker.ts"
   },
   "dependencies": {
     "@hou-ge/contracts": "*",

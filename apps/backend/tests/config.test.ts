@@ -57,3 +57,48 @@ test("user identity requires search; bot cannot silently use user search",()=>{
  assert.equal(schema.safeParse({...sample,feishu:{...feishu,identity:"bot"}}).success,false);
  assert.equal(schema.safeParse({...sample,feishu:{...feishu,messageSource:{...feishu.messageSource,mode:"polling"}}}).success,false);
 });
+test("v2 requirements-only mode needs no Feishu/GitHub credentials and remains safely redacted",async()=>{
+ const {schemaV2,featuresFor,requirePrConfig,redact}=await import("../src/config/load.js");
+ const config=schemaV2.parse({schemaVersion:2,features:{prApproval:false,requirements:true},runtime:sample.runtime});
+ assert.deepEqual(featuresFor(config),{prApproval:false,requirements:true});
+ assert.equal(schemaV2.safeParse({...config,feishu:{appSecret:""},github:{auth:{token:""}}}).success,true);
+ assert.throws(()=>requirePrConfig(config),/not enabled/);
+ assert.ok(!redact(config,`value=${sample.runtime.webToken}`).includes(sample.runtime.webToken));
+ assert.equal(schemaV2.safeParse({...config,features:{prApproval:true,requirements:true}}).success,false);
+ assert.deepEqual(featuresFor(schema.parse(sample)),{prApproval:true,requirements:false});
+});
+test("explicit process opt-in enables requirements without changing a v1 configuration",async()=>{
+ const {loadConfig,featuresFor}=await import("../src/config/load.js");
+ const {mkdtemp,writeFile,readFile,rm}=await import("node:fs/promises");
+ const {tmpdir}=await import("node:os");const {join}=await import("node:path");
+ const previousConfig=process.env.HOU_GE_CONFIG,previousOverride=process.env.HOU_GE_ENABLE_REQUIREMENTS;
+ const dir=await mkdtemp(join(tmpdir(),"hou-ge-feature-")),path=join(dir,"config.json");
+ try {
+  const original=JSON.stringify(sample);await writeFile(path,original);process.env.HOU_GE_CONFIG=path;
+  delete process.env.HOU_GE_ENABLE_REQUIREMENTS;
+  assert.deepEqual(featuresFor(loadConfig()),{prApproval:true,requirements:false});
+  process.env.HOU_GE_ENABLE_REQUIREMENTS="1";
+  const combined=loadConfig();
+  assert.equal(combined.schemaVersion,2);
+  assert.deepEqual(featuresFor(combined),{prApproval:true,requirements:true});
+  assert.equal(await readFile(path,"utf8"),original);
+  delete process.env.HOU_GE_ENABLE_REQUIREMENTS;
+  assert.deepEqual(featuresFor(loadConfig()),{prApproval:true,requirements:false});
+  process.env.HOU_GE_ENABLE_REQUIREMENTS="0";
+  assert.deepEqual(featuresFor(loadConfig()),{prApproval:true,requirements:false});
+  process.env.HOU_GE_ENABLE_REQUIREMENTS="invalid";
+  assert.throws(loadConfig,/HOU_GE_ENABLE_REQUIREMENTS/);
+  await writeFile(path,JSON.stringify({schemaVersion:2,features:{prApproval:false,requirements:false},runtime:sample.runtime}));
+  process.env.HOU_GE_ENABLE_REQUIREMENTS="1";
+  assert.throws(loadConfig,/Requirements disabled in v2 configuration/);
+  process.env.HOU_GE_ENABLE_REQUIREMENTS="0";
+  assert.deepEqual(featuresFor(loadConfig()),{prApproval:false,requirements:false});
+  await writeFile(path,JSON.stringify({schemaVersion:2,features:{prApproval:false,requirements:true},runtime:sample.runtime}));
+  process.env.HOU_GE_ENABLE_REQUIREMENTS="1";
+  assert.deepEqual(featuresFor(loadConfig()),{prApproval:false,requirements:true});
+ } finally {
+  if(previousConfig===undefined)delete process.env.HOU_GE_CONFIG;else process.env.HOU_GE_CONFIG=previousConfig;
+  if(previousOverride===undefined)delete process.env.HOU_GE_ENABLE_REQUIREMENTS;else process.env.HOU_GE_ENABLE_REQUIREMENTS=previousOverride;
+  await rm(dir,{recursive:true,force:true});
+ }
+});

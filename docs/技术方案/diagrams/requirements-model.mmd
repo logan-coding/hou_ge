@@ -1,0 +1,67 @@
+%%{init: {"themeCSS": ".edgeLabel .label text, .edgeLabel .label tspan { fill: #222; } .edgeLabel .label rect { fill: #fff; }"}}%%
+erDiagram
+    requirementInputs ||--o{ requirementInputLinks : "材料片段关联"
+    requirements ||--o{ requirementInputLinks : "来源依据"
+    requirements ||--o{ requirementEvents : "变更历史"
+    requirements ||--o{ requirementAnalyses : "版本分析"
+    requirementInputs |o--o{ requirementAiRuns : "整理输入"
+    requirements |o--o{ requirementAiRuns : "分析目标"
+    requirementAiRuns ||--o{ requirementUpdateProposals : "生成建议"
+    requirementAiRuns ||--o| requirementAnalyses : "分析结果"
+
+    requirementInputs {
+        uuid id PK
+        text owner_id
+        text raw_text
+        text request_key "owner 范围内唯一"
+        datetime created_at
+    }
+    requirements {
+        uuid id PK
+        text owner_id
+        text title
+        json content
+        json field_protection
+        text status
+        text progress_note
+        date due_on
+        int version
+    }
+    requirementInputLinks {
+        uuid input_id FK
+        uuid requirement_id FK
+        text fragment_key
+    }
+    requirementEvents {
+        uuid id PK
+        uuid requirement_id FK
+        text actor_kind
+        text request_key
+        json field_diff
+        int requirement_version
+    }
+    requirementAiRuns {
+        uuid id PK
+        uuid input_id FK
+        uuid requirement_id FK
+        text kind
+        text state
+        text attempt_token
+        int base_version
+    }
+    requirementUpdateProposals {
+        uuid id PK
+        uuid run_id FK
+        text kind
+        json candidate_or_diff
+        text resolution
+    }
+    requirementAnalyses {
+        uuid id PK
+        uuid requirement_id FK
+        uuid run_id FK
+        int requirement_version
+        date judgment_date
+        json facts_and_evidence
+        json result
+    }
